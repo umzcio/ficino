@@ -62,14 +62,21 @@ cp deploy/<loopback|tailnet>/docker-compose.override.example.yml docker-compose.
 - Both web nginx configs pass the browser's `Host` to the api, which answers 421 to any name it does
   not know (its DNS-rebinding guard): localhost, `127.0.0.1`, `::1`, the hostnames in `CORS_ORIGINS`
   and `ALLOWED_HOSTS`. So `CORS_ORIGINS` in `.env` must be the node's own `https://<node>.<tailnet>.ts.net`
-  URL, or every API call fails with 421. The loopback override needs nothing: `localhost` is always allowed.
+  URL, or every API call fails with 421.
+- For the loopback override, `CORS_ORIGINS` is `http://localhost:8080` (the `.env.example` value) or empty:
+  `localhost` is always allowed, and any other name there becomes a name the api answers to. `CORS_ORIGINS` has
+  no default, and the api and worker refuse to start on a reserved example name (`*.example`, `example.com`, …),
+  so an `.env` copied from an older example that still holds `https://ficino.example` stops with that message.
 - `web` shares the sidecar's namespace: if `ficino-ts` is recreated alone, recreate `web` too
   (`docker compose up -d --force-recreate ts web`).
 
 ## Behind your own reverse proxy
 
 With `AUTH_PROVIDER=basic`, the api limits logins (5 per 15 minutes) and registrations (3 per hour)
-per client address, and records that address in the audit log. It takes the address from the
+per client address, and records that address in the audit log. An IPv6 client counts as its /64, since one
+subscriber can send from any address in it. Failed logins are also limited per account (10 per 15 minutes from
+all clients together); a client that signed in to the account in the last 30 days may still sign in while that
+limit is reached. It takes the address from the
 `X-Real-IP` the web nginx sets, but only when the request comes from a peer in `TRUSTED_PROXIES`
 (default: loopback and the private ranges, which covers web on the compose network); from any other
 peer it uses the peer itself.

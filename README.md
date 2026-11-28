@@ -142,7 +142,7 @@ Each persona can be enabled/disabled and configured via Settings. You can reply 
 - **Two providers**: `AUTH_PROVIDER=none` (the default: a single owner, no login) or `basic` (email/password accounts)
 - **Basic auth**: bcrypt password hashes, sessions stored in Postgres (HTTP-only cookie, 7-day sliding expiry); the first account may always register, later ones only with `ALLOW_REGISTRATION=true`
 - **CSRF**: double-submit cookie on every state-changing request except login and registration; rejections are logged (`csrf_rejected`)
-- **Rate limits**: per-user daily budgets kept in Postgres under `basic` (uploads, generations, posts, summaries, replies, DMs, audio)
+- **Rate limits**: per-user daily budgets kept in Postgres under `basic` (uploads, generations, posts, summaries, replies, DMs, audio); login and registration limits per client (IPv4 address or IPv6 /64), and failed logins per account
 
 ### PWA + Offline Mode
 - **Installable**: add to home screen on iOS/Android, standalone fullscreen app — no App Store
@@ -243,7 +243,8 @@ git clone https://github.com/umzcio/ficino.git
 cd ficino
 
 # Configure: in postgres.env set POSTGRES_PASSWORD (Postgres reads only that file); in .env set the
-# same password in DATABASE_URL, SIGNED_URL_KEY, CORS_ORIGINS, AUTH_PROVIDER and your providers.
+# same password in DATABASE_URL, SIGNED_URL_KEY, AUTH_PROVIDER and your providers (CORS_ORIGINS stays
+# http://localhost:8080 for this loopback setup).
 # .env.example lists every server setting: the usual ones first, the rest commented out at their defaults.
 cp postgres.env.example postgres.env && chmod 600 postgres.env
 cp .env.example .env
@@ -259,9 +260,10 @@ browsers accept them over plain http on `localhost` only).
 
 The API answers only to the host names it expects, so a web page on another name that later resolves to this
 machine (DNS rebinding) gets 421 instead of your library: `localhost`, `127.0.0.1`, `::1`, the hostnames in
-`CORS_ORIGINS` and any in `ALLOWED_HOSTS` (comma-separated; `*` turns the check off). Behind your own domain, set
-`CORS_ORIGINS` to the URL you browse to (for example `https://ficino.example`) and that name is allowed; add
-`ALLOWED_HOSTS` only if browsers reach the API under a different name than the web.
+`CORS_ORIGINS` and any in `ALLOWED_HOSTS` (comma-separated; `*` turns the check off). `CORS_ORIGINS` has no default,
+so unset or empty means loopback names only. Behind your own domain, set `CORS_ORIGINS` to the https URL you browse to
+and that name is allowed; add `ALLOWED_HOSTS` only if browsers reach the API under a different name than the web. List
+only names you own: the API refuses to start on a placeholder name such as `ficino.example`.
 
 Running `AUTH_PROVIDER=basic` behind your own reverse proxy? Set `REAL_IP_FROM` on the web service so the
 login and registration limits count each client rather than the proxy (see "Behind your own reverse proxy" in

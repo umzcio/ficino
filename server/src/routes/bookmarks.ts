@@ -7,6 +7,7 @@ import { toPydanticIso } from '../db/time.js';
 import { HttpError } from '../http/errors.js';
 import { body, params, query, pyInt } from '../http/validate.js';
 import { LIMITS } from '../shared/constants.js';
+import { BOOKMARKS_LIST_BYTES, MAX_BOOKMARK_SNAPSHOT_BYTES } from '../shared/inputLimits.js';
 
 const createSchema = z.object({
   feed_id: z.string(),
@@ -14,6 +15,8 @@ const createSchema = z.object({
   message_index: z.number().int().default(-1),
   post_snapshot: z.record(z.string(), z.unknown()),
 });
+const tooLarge = () => new HttpError(413, 'Bookmarked post is too large');
+
 const byPostParams = z.object({ feed_id: z.string(), post_index: pyInt });
 const byPostQuery = z.object({ message_index: pyInt.default(-1) });
 
@@ -23,12 +26,24 @@ export function bookmarksRoutes(): Hono<AppEnv> {
 
   r.get('/', async (c) => {
     const { sql } = c.var.deps;
+    // Newest first, rows stored over the snapshot cap (before it existed) left out, and only as many rows as fit
+    // BOOKMARKS_LIST_BYTES of snapshot text: what one request reads and sends is bounded whatever is stored.
+    // The window runs over ids and sizes only, so oversized snapshots are never read into the result.
     const rows = await sql`
-      SELECT id, feed_id, post_index, message_index, post_snapshot, bookmarked_at
-      FROM bookmarks
-      WHERE user_id = ${c.var.user.id}
-      ORDER BY bookmarked_at DESC
-      LIMIT ${LIMITS.LIBRARY}`;
+      SELECT b.id, b.feed_id, b.post_index, b.message_index, b.post_snapshot, b.bookmarked_at
+      FROM (
+        SELECT id, bookmarked_at, sum(size) OVER (ORDER BY bookmarked_at DESC, id) AS running
+        FROM (
+          SELECT id, bookmarked_at, octet_length(post_snapshot::text) AS size
+          FROM bookmarks WHERE user_id = ${c.var.user.id}
+        ) sized
+        WHERE size <= ${MAX_BOOKMARK_SNAPSHOT_BYTES}
+        ORDER BY bookmarked_at DESC, id
+        LIMIT ${LIMITS.LIBRARY}
+      ) budgeted
+      JOIN bookmarks b ON b.id = budgeted.id
+      WHERE budgeted.running <= ${BOOKMARKS_LIST_BYTES}
+      ORDER BY budgeted.bookmarked_at DESC, budgeted.id`;
     return c.json(
       rows.map((x) => ({
         id: String(x.id),
@@ -45,14 +60,23 @@ export function bookmarksRoutes(): Hono<AppEnv> {
     const { sql, logger } = c.var.deps;
     const userId = c.var.user.id;
     const b = c.req.valid('json');
+    // Cheap first check on the compact JSON; the column's check (the stored text's size) decides at the cap.
+    if (Buffer.byteLength(JSON.stringify(b.post_snapshot)) > MAX_BOOKMARK_SNAPSHOT_BYTES) throw tooLarge();
     const [owner] = await sql`SELECT 1 FROM feeds WHERE id = ${b.feed_id} AND user_id = ${userId}`;
     if (!owner) throw new HttpError(404, 'Feed not found');
 
-    const [row] = await sql`
-      INSERT INTO bookmarks (user_id, feed_id, post_index, message_index, post_snapshot)
-      VALUES (${userId}, ${b.feed_id}, ${b.post_index}, ${b.message_index}, ${sql.json(b.post_snapshot as never)})
-      ON CONFLICT (user_id, feed_id, post_index, message_index) DO NOTHING
-      RETURNING id`;
+    let row: Record<string, any> | undefined;
+    try {
+      [row] = await sql`
+        INSERT INTO bookmarks (user_id, feed_id, post_index, message_index, post_snapshot)
+        VALUES (${userId}, ${b.feed_id}, ${b.post_index}, ${b.message_index}, ${sql.json(b.post_snapshot as never)})
+        ON CONFLICT (user_id, feed_id, post_index, message_index) DO NOTHING
+        RETURNING id`;
+    } catch (e) {
+      const err = e as { code?: string; constraint_name?: string };
+      if (err.code === '23514' && err.constraint_name === 'bookmarks_snapshot_size') throw tooLarge();
+      throw e;
+    }
     if (row) {
       logger.info({ feed_id: b.feed_id, post_index: b.post_index, message_index: b.message_index }, 'bookmark_created');
       return c.json({ id: String(row.id), status: 'created' }, 201);

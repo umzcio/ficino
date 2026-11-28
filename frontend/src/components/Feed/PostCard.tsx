@@ -5,7 +5,8 @@ import {
   RefreshCw, EyeOff, Bug, Copy, Quote, StickyNote, Trash2
 } from 'lucide-react'
 import type { FeedPost } from '../../types'
-import { sendReply, sendZap, getPostReplies, getCitation, regeneratePost, deletePost, updateSettings, deleteReplyMessage, type ReplyMessage } from '../../lib/api'
+import { sendReply, sendZap, getPostReplies, getCitation, regeneratePost, deletePost, updateSettings, deleteReplyMessage, getApiErrorDetail, type ReplyMessage } from '../../lib/api'
+import { ANNOTATION_MAX_CHARS } from '../../lib/inputLimits'
 import { usePersonas } from '../../hooks/usePersonas'
 import { InlineMd } from './_shared/InlineMd'
 import { Md } from '../_shared/Md'
@@ -130,6 +131,7 @@ function PostCardImpl({ post: storedPost, feedId, postIndex = 0, bookmarkedId, o
   const [toast, setToast] = useState<string | null>(null)
   const [noteEditing, setNoteEditing] = useState(false)
   const [noteText, setNoteText] = useState(annotation || '')
+  const [noteError, setNoteError] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const noteRef = useRef<HTMLTextAreaElement>(null)
   const loadRequestRef = useRef(0)
@@ -228,6 +230,27 @@ function PostCardImpl({ post: storedPost, feedId, postIndex = 0, bookmarkedId, o
     setMentionQuery(null)
     setMentionIdx(0)
     requestAnimationFrame(() => inputRef.current?.focus())
+  }
+
+  const closeNoteEditor = () => {
+    setNoteEditing(false)
+    setNoteError(null)
+  }
+
+  // The editor closes once the save resolves; a refused save (e.g. over the server's length limit) keeps the text
+  // and shows the server's reason.
+  const saveNote = async () => {
+    const text = noteText.trim()
+    if (!text || !feedId) {
+      closeNoteEditor()
+      return
+    }
+    try {
+      await onAnnotationSave?.(feedId, postIndex, text)
+      closeNoteEditor()
+    } catch (err) {
+      setNoteError(getApiErrorDetail(err, 'Could not save the note. Try again.'))
+    }
   }
 
   const handleZap = async (targetKey: string, sourceKey: string, sourceMessage: string) => {
@@ -811,36 +834,34 @@ function PostCardImpl({ post: storedPost, feedId, postIndex = 0, bookmarkedId, o
               value={noteText}
               onChange={(e) => setNoteText(e.target.value)}
               placeholder="Add a personal note..."
+              maxLength={ANNOTATION_MAX_CHARS}
+              aria-invalid={noteError ? true : undefined}
               rows={3}
               className="w-full bg-bg-hover border border-border rounded-lg px-3 py-2 text-[13px] text-text resize-none focus:outline-none focus:border-gold/40 transition-colors"
               onKeyDown={(e) => {
-                if (e.key === 'Escape') { setNoteEditing(false) }
-                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                  if (noteText.trim() && feedId) {
-                    onAnnotationSave?.(feedId, postIndex, noteText.trim())
-                  }
-                  setNoteEditing(false)
-                }
+                if (e.key === 'Escape') { closeNoteEditor() }
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) void saveNote()
               }}
             />
+            {noteError && (
+              <div role="alert" className="text-[12px] text-persona-skeptic mt-1">{noteError}</div>
+            )}
             <div className="flex items-center justify-between mt-1.5">
-              <span className="text-[11px] text-text-muted">Ctrl+Enter to save, Esc to cancel</span>
+              <span className="text-[11px] text-text-muted">
+                Ctrl+Enter to save, Esc to cancel
+                {noteText.length > ANNOTATION_MAX_CHARS * 0.9 && ` · ${noteText.length}/${ANNOTATION_MAX_CHARS}`}
+              </span>
               <div className="flex gap-2">
                 <button
                   className="text-[12px] text-text-muted bg-transparent border-none cursor-pointer hover:text-text"
-                  onClick={() => setNoteEditing(false)}
+                  onClick={closeNoteEditor}
                 >
                   Cancel
                 </button>
                 <button
                   className="text-[12px] text-gold bg-gold/10 border border-gold/20 rounded-lg px-3 py-1 cursor-pointer hover:bg-gold/15 font-semibold disabled:opacity-40"
                   disabled={!noteText.trim()}
-                  onClick={() => {
-                    if (noteText.trim() && feedId) {
-                      onAnnotationSave?.(feedId, postIndex, noteText.trim())
-                    }
-                    setNoteEditing(false)
-                  }}
+                  onClick={() => void saveNote()}
                 >
                   Save
                 </button>

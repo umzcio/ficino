@@ -6,7 +6,8 @@ it('defaults match api/config.py', () => {
   expect(c.databaseUrl).toBe('postgresql://ficino:ficino@postgres:5432/ficino');
   expect(c.environment).toBe('development');
   expect(c.authProvider).toBe('none');
-  expect(c.corsOrigins).toEqual(['https://ficino.app', 'https://ficino.ai']);
+  // No built-in origins: CORS_ORIGINS names are also Host names the api answers to (DNS-rebinding guard).
+  expect(c.corsOrigins).toEqual([]);
   expect([c.uploadDir, c.figuresDir, c.mediaDir]).toEqual(['/app/uploads', '/app/figures', '/app/media']);
   expect(c.maxUploadSizeMb).toBe(50);
   expect(c.ollamaBaseUrl).toBe('http://host.docker.internal:11434');
@@ -46,12 +47,41 @@ it('an empty boolean uses the default', () => {
 it('CORS_ORIGINS splits on commas and drops blanks', () => {
   expect(loadConfig({ CORS_ORIGINS: 'https://a, ,https://b' }).corsOrigins).toEqual(['https://a', 'https://b']);
 });
+it('CORS_ORIGINS: unset or blank is no origins', () => {
+  expect(loadConfig({ CORS_ORIGINS: '' }).corsOrigins).toEqual([]);
+  expect(loadConfig({ CORS_ORIGINS: ' , ' }).corsOrigins).toEqual([]);
+});
+it('CORS_ORIGINS refuses a documentation placeholder name (example, example.com/.net/.org and their subdomains)', () => {
+  for (const origin of [
+    'https://ficino.example',
+    'http://example',
+    'https://ficino.example:8443',
+    'https://FICINO.Example.',
+    'https://example.com',
+    'https://app.example.net',
+    'http://www.example.org:8080',
+  ]) {
+    expect(() => loadConfig({ CORS_ORIGINS: `https://ok.test,${origin}` }), origin).toThrow(
+      `CORS_ORIGINS entry ${origin} is a placeholder`,
+    );
+  }
+  expect(() => loadConfig({ CORS_ORIGINS: 'https://ficino.example' })).toThrow(
+    'set CORS_ORIGINS to the URL people browse to (http://localhost:8080 for the loopback install) or leave it empty',
+  );
+  // Look-alikes that are not reserved example names are the operator's own business.
+  expect(loadConfig({ CORS_ORIGINS: 'https://example.co,https://myexample.com,https://example.test' }).corsOrigins).toHaveLength(3);
+});
+it('ALLOWED_HOSTS refuses a documentation placeholder name', () => {
+  for (const host of ['ficino.example', 'Example.COM:8443', 'api.example.org']) {
+    expect(() => loadConfig({ ALLOWED_HOSTS: `ok.test,${host}` }), host).toThrow(`ALLOWED_HOSTS entry ${host} is a placeholder`);
+  }
+});
 it('ALLOWED_HOSTS: unset is no extra hosts; entries are trimmed, lowercased and stripped of ports', () => {
   expect(loadConfig({}).allowedHosts).toEqual([]);
   expect(loadConfig({ ALLOWED_HOSTS: '' }).allowedHosts).toEqual([]);
-  expect(loadConfig({ ALLOWED_HOSTS: ' a.example, B.Example:8443 ,, [::1]:8000, ::1, 127.0.0.1 ' }).allowedHosts).toEqual([
-    'a.example',
-    'b.example',
+  expect(loadConfig({ ALLOWED_HOSTS: ' a.test, B.Test:8443 ,, [::1]:8000, ::1, 127.0.0.1 ' }).allowedHosts).toEqual([
+    'a.test',
+    'b.test',
     '::1',
     '::1',
     '127.0.0.1',
@@ -59,11 +89,11 @@ it('ALLOWED_HOSTS: unset is no extra hosts; entries are trimmed, lowercased and 
 });
 it('ALLOWED_HOSTS=* (alone or in the list) turns the host check off', () => {
   expect(loadConfig({ ALLOWED_HOSTS: '*' }).allowedHosts).toBe('*');
-  expect(loadConfig({ ALLOWED_HOSTS: 'a.example, *' }).allowedHosts).toBe('*');
+  expect(loadConfig({ ALLOWED_HOSTS: 'a.test, *' }).allowedHosts).toBe('*');
 });
 it('ALLOWED_HOSTS rejects an entry that is not a host name', () => {
-  expect(() => loadConfig({ ALLOWED_HOSTS: 'a.example,https://b.example' })).toThrow(
-    'ALLOWED_HOSTS entry is not a host name: https://b.example',
+  expect(() => loadConfig({ ALLOWED_HOSTS: 'a.test,https://b.test' })).toThrow(
+    'ALLOWED_HOSTS entry is not a host name: https://b.test',
   );
   expect(() => loadConfig({ ALLOWED_HOSTS: 'a/b' })).toThrow('ALLOWED_HOSTS entry is not a host name: a/b');
 });

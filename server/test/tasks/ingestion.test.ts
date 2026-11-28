@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as mupdf from 'mupdf';
+import { pino } from 'pino';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig, type Config } from '../../src/config.js';
 import { createSql } from '../../src/db/sql.js';
@@ -14,15 +15,17 @@ import { EMBED_STORE_BATCH, storeChunks } from '../../src/ingest/store.js';
 import { makeJobContext } from '../../src/jobs/context.js';
 import { createBoss, JobQueue } from '../../src/jobs/queue.js';
 import { logger } from '../../src/logger.js';
+import { MAX_SECTION_CHARS } from '../../src/shared/section.js';
 import { LocalStorage } from '../../src/storage/local.js';
 import { FIGURE_FINALIZE_MARGIN_MS, processPaper } from '../../src/tasks/ingestion.js';
 import type { WorkerDeps } from '../../src/worker/handlers.js';
 import { HANDLERS } from '../../src/worker/handlers.js';
 import { startWorker, type RunningWorker } from '../../src/worker/main.js';
+import { client, testApp } from '../helpers/client.js';
 import { createScratchDb, resetDb, seedUsers, testSql, type Seeded } from '../helpers/db.js';
 import { fakeProviders, fakeVector, type FakeProviderOpts } from '../helpers/fakeProviders.js';
 import { testQueue } from '../helpers/queue.js';
-import { formBomb, glyphPages, headingPairs } from '../helpers/pdfBombs.js';
+import { formBomb, glyphPages, headingPairs, longHeadingPaper } from '../helpers/pdfBombs.js';
 
 const sql = testSql();
 const SAMPLE = new Uint8Array(readFileSync(new URL('../fixtures/sample.pdf', import.meta.url)));
@@ -236,6 +239,90 @@ describe('processPaper', () => {
     await processPaper({ paper_id: id }, ctxFor().ctx, depsWith(fakes().deps));
     expect(await sentJobs('generate_feed')).toEqual([{ corpus_id: s.workspace_a, user_id: s.user_a }]);
     expect(await sentJobs('check_contradictions')).toEqual([{ paper_id: id }]);
+  });
+
+  it('auto_generate_on_upload under AUTH_PROVIDER=none charges no per-user budget', async () => {
+    await setSettings(s.user_a, { auto_generate_on_upload: true });
+    for (let i = 0; i < 2; i++) {
+      const id = await newPaper(s.user_a, SAMPLE, s.workspace_a);
+      await processPaper({ paper_id: id }, ctxFor().ctx, depsWith(fakes().deps));
+    }
+    expect(await sentJobs('generate_feed')).toHaveLength(2);
+    expect(await sql`SELECT key FROM rate_limits`).toEqual([]);
+  });
+
+  describe('auto_generate_on_upload under AUTH_PROVIDER=basic', () => {
+    const limited = (n: number): Partial<Config> => ({
+      authProvider: 'basic',
+      rateLimits: { ...config.rateLimits, feed_generation: n },
+    });
+    const basicDeps = (n: number): WorkerDeps => ({ ...depsWith(fakes().deps), config: { ...config, ...limited(n) } });
+    const route = (n: number) =>
+      client(testApp({ user: { id: s.user_a, email: 'a@example.invalid', display_name: 'A' }, config: limited(n) }));
+    function capture() {
+      const lines: Array<Record<string, unknown>> = [];
+      const log = pino({ level: 'debug' }, { write: (line: string) => void lines.push(JSON.parse(line)) });
+      const ac = new AbortController();
+      const ctx = makeJobContext(
+        { id: randomUUID(), name: 'process_paper', retryCount: 0, signal: ac.signal },
+        sql,
+        log,
+        600_000,
+        2,
+      );
+      return { ctx, lines };
+    }
+
+    it('a used-up feed_generation budget completes the paper but sends no generate_feed, with a log', async () => {
+      await setSettings(s.user_a, { auto_generate_on_upload: true });
+      const r = route(2);
+      expect((await r.post('/feed/generate', {})).status).toBe(202);
+      expect((await r.post('/feed/generate', {})).status).toBe(202);
+      expect((await r.post('/feed/generate', {})).status).toBe(429);
+      const before = (await sentJobs('generate_feed')).length;
+
+      const id = await newPaper(s.user_a, SAMPLE, s.workspace_a);
+      const { ctx, lines } = capture();
+      const result = await processPaper({ paper_id: id }, ctx, basicDeps(2));
+      expect(result.status).toBe('complete');
+      expect((await paper(id)).status).toBe('complete');
+      expect(await sentJobs('generate_feed')).toHaveLength(before);
+      expect(await sentJobs('check_contradictions')).toEqual([{ paper_id: id }]);
+      expect(lines.filter((l) => l.msg === 'auto_generate_skipped_rate_limited')).toEqual([
+        expect.objectContaining({ user_id: s.user_a, limit: 2 }),
+      ]);
+      expect(lines.filter((l) => l.msg === 'auto_generate_dispatched')).toEqual([]);
+    });
+
+    it('N completed uploads use N units of the bucket POST /feed/generate reads', async () => {
+      await setSettings(s.user_a, { auto_generate_on_upload: true });
+      for (let i = 0; i < 2; i++) {
+        const id = await newPaper(s.user_a, SAMPLE, s.workspace_a);
+        await processPaper({ paper_id: id }, ctxFor().ctx, basicDeps(3));
+      }
+      expect(await sentJobs('generate_feed')).toEqual([
+        { corpus_id: s.workspace_a, user_id: s.user_a },
+        { corpus_id: s.workspace_a, user_id: s.user_a },
+      ]);
+      const r = route(3);
+      expect((await r.post('/feed/generate', {})).status).toBe(202);
+      expect((await r.post('/feed/generate', {})).status).toBe(429);
+    });
+
+    it('one user’s used-up budget does not stop another user’s auto generation', async () => {
+      await setSettings(s.user_a, { auto_generate_on_upload: true });
+      await setSettings(s.user_b, { auto_generate_on_upload: true });
+      const a = await newPaper(s.user_a, SAMPLE, s.workspace_a);
+      await processPaper({ paper_id: a }, ctxFor().ctx, basicDeps(1));
+      const a2 = await newPaper(s.user_a, SAMPLE, s.workspace_a);
+      await processPaper({ paper_id: a2 }, ctxFor().ctx, basicDeps(1));
+      const b = await newPaper(s.user_b, SAMPLE, s.workspace_b);
+      await processPaper({ paper_id: b }, ctxFor().ctx, basicDeps(1));
+      expect(await sentJobs('generate_feed')).toEqual([
+        { corpus_id: s.workspace_a, user_id: s.user_a },
+        { corpus_id: s.workspace_b, user_id: s.user_b },
+      ]);
+    });
   });
 
   it('auto_generate_on_upload without a corpus sends no generate_feed', async () => {
@@ -468,6 +555,42 @@ describe('processPaper', () => {
     const r = await processPaper({ paper_id: id }, ctxFor().ctx, { ...depsWith(fakes().deps), config: chunkCeiling(40) });
     expect(r).toMatchObject({ status: 'complete', chunk_count: 40 });
     expect((await paper(id)).chunk_count).toBe(40);
+  });
+
+  // Security review: a heading line of any length was the section name of every chunk after it, so one small PDF
+  // with a ~150k-character heading and hundreds of chunks stored gigabytes. The name is capped at MAX_SECTION_CHARS.
+  const sectionSizes = async (paperId: string) => {
+    const [r] = await sql`
+      SELECT count(*)::int AS n, max(char_length(section))::int AS longest, sum(octet_length(section))::bigint AS bytes
+      FROM chunks WHERE paper_id = ${paperId}`;
+    return { n: r!.n as number, longest: r!.longest as number, bytes: Number(r!.bytes) };
+  };
+
+  it('a PDF heading near MAX_PAGE_CHARS followed by hundreds of chunks stores capped section names', async () => {
+    await setSettings(s.user_a, { extraction_mode: 'pymupdf', chunk_max_tokens: 100 });
+    const id = await newPaper(s.user_a, longHeadingPaper(150_000, 30));
+    const r = await processPaper({ paper_id: id }, ctxFor().ctx, depsWith(fakes().deps));
+    expect(r).toMatchObject({ status: 'complete' });
+    const got = await sectionSizes(id);
+    expect(got.n).toBeGreaterThan(200);
+    expect(got.longest).toBe(MAX_SECTION_CHARS);
+    expect(got.bytes).toBeLessThanOrEqual(got.n * MAX_SECTION_CHARS);
+    const [first] = await sql`SELECT section FROM chunks WHERE paper_id = ${id} ORDER BY chunk_index LIMIT 1`;
+    expect(first!.section).toBe('a'.repeat(MAX_SECTION_CHARS));
+  });
+
+  it('a vision page with a huge heading stores capped section names too', async () => {
+    await setSettings(s.user_a, { extraction_mode: 'vision', chunk_max_tokens: 100 });
+    const id = await newPaper(s.user_a, SAMPLE);
+    const body = Array.from({ length: 1500 }, (_, i) => `Point ${i} is stated plainly.`).join(' ');
+    const page = `# ${'V'.repeat(150_000)}\n\n${body}`;
+    const f = fakes({ chat: (_b, i) => (i.purpose === 'vision' ? page : i.purpose === 'metadata' ? '{}' : 'x') });
+    const r = await processPaper({ paper_id: id }, ctxFor().ctx, depsWith(f.deps));
+    expect(r).toMatchObject({ status: 'complete' });
+    const got = await sectionSizes(id);
+    expect(got.n).toBeGreaterThan(100);
+    expect(got.longest).toBe(MAX_SECTION_CHARS);
+    expect(got.bytes).toBeLessThanOrEqual(got.n * MAX_SECTION_CHARS);
   });
 
   it('vision text over MAX_PAPER_CHUNKS fails the same way, before any embedding call', async () => {

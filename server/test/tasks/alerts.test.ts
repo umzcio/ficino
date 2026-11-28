@@ -11,6 +11,8 @@ import {
   createAlert,
   dedupeHash,
 } from '../../src/tasks/alerts.js';
+import { buildShortCite } from '../../src/feed/personas.js';
+import type { Chunk } from '../../src/feed/types.js';
 import { HANDLERS, type WorkerDeps } from '../../src/worker/handlers.js';
 import { resetDb, seedUsers, testSql, type Seeded } from '../helpers/db.js';
 import { fakeProviders } from '../helpers/fakeProviders.js';
@@ -199,6 +201,44 @@ describe('checkContradictions', () => {
     for (const bad of ['DROPREF', 'DROPFUND', 'DROPBIB', 'DROPACK']) expect(sent).not.toContain(bad);
   });
 
+  // Security review: the check read every chunk (and its section) of up to 8 other papers to use 8 contents of each.
+  it('reads only the content of the chunks it samples: 8 per paper, and no section', async () => {
+    const mine = await paper(s.user_a, s.workspace_a, { daysOld: 0 });
+    const others = [await paper(s.user_a, s.workspace_a, { daysOld: 0 }), await paper(s.user_a, s.workspace_a, { daysOld: 0 })];
+    const big = 's'.repeat(100_000);
+    await chunks(mine, s.user_a, Array.from({ length: 12 }, (_, i): [string, string] => [big, `MINE${i}`]));
+    for (const [n, o] of others.entries()) {
+      await chunks(o, s.user_a, [
+        ['references', `SKIP${n}`],
+        ...Array.from({ length: 20 }, (_, i): [string, string] => [big, `O${n}-${i}-`]),
+      ]);
+    }
+    const h = harness();
+    const read: Array<Record<string, unknown>> = [];
+    const recording = new Proxy(sql, {
+      apply(target, self, args: unknown[]) {
+        const q = Reflect.apply(target, self, args) as unknown;
+        const strings = args[0] as TemplateStringsArray | undefined;
+        if (!Array.isArray(strings) || !('raw' in strings) || !strings.join('').includes('FROM chunks')) return q;
+        return (q as Promise<Array<Record<string, unknown>>>).then((rows) => {
+          read.push(...rows);
+          return rows;
+        });
+      },
+    });
+    await checkContradictions({ paper_id: mine }, h.ctx, { ...h.deps, sql: recording });
+    expect(read.every((r) => !('section' in r))).toBe(true);
+    expect(read.filter((r) => String(r.content).startsWith('MINE'))).toHaveLength(8);
+    for (const n of [0, 1]) {
+      const got = read.filter((r) => String(r.content).startsWith(`O${n}-`)).map((r) => r.content);
+      expect(got).toEqual(Array.from({ length: 8 }, (_, i) => `O${n}-${i}-`));
+    }
+    expect(read).toHaveLength(8 + 16);
+    const sent = h.providers.calls.map((c) => JSON.stringify(c.body)).join('\n');
+    expect(sent).not.toContain('SKIP');
+    expect(sent).not.toMatch(/O[01]-(8|9|1\d)-/);
+  });
+
   it('returns the Python skipped reasons', async () => {
     const h = harness();
     expect(await checkContradictions({ paper_id: randomUUID() }, h.ctx, h.deps)).toEqual({
@@ -279,6 +319,18 @@ describe('checkPostFeed', () => {
       metadata: { paper_id: gap, paper_title: 'Gap Paper' },
       dedupe_hash: dedupeHash('reading_gap', gap),
     });
+  });
+
+  it('matches reading_gap on the bounded cite of a long multi-line title (deliberate change 34)', async () => {
+    const title = 'Long\n  Title ' + 'w'.repeat(400);
+    const gap = await paper(s.user_a, s.workspace_a, { title, daysOld: 0 });
+    const ref = buildShortCite({ paper_authors: [], paper_title: title, paper_year: 2024 } as unknown as Chunk);
+    const f = await addFeed(s.user_a, [{ id: 1, post_type: 'post', paper_ref: ref }]);
+    const h = harness();
+    await checkPostFeed({ feed_id: f }, h.ctx, h.deps);
+    const rows = await alerts();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ alert_type: 'reading_gap', metadata: { paper_id: gap } });
   });
 
   it('skips a missing feed and an empty one', async () => {

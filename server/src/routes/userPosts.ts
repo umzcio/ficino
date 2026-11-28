@@ -12,6 +12,7 @@ import { body, pyMaxLen } from '../http/validate.js';
 import type { JobState } from '../jobs/queue.js';
 import type { QueueName } from '../jobs/registry.js';
 import { LIMITS } from '../shared/constants.js';
+import { boundPostSources } from '../shared/section.js';
 import { isUuid } from '../shared/uuid.js';
 
 const DISPATCH_FAILED = 'Failed to dispatch Archivist response. Try again.';
@@ -24,7 +25,7 @@ function shape(row: postgres.Row) {
     id: String(row.id),
     content: row.content,
     replies: row.replies,
-    sources: row.sources,
+    sources: boundPostSources(row.sources), // deliberate change 32
     status: row.status,
     created_at: toPydanticIso(row.created_at ?? null),
   };

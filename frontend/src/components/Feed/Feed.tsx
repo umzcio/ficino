@@ -87,7 +87,7 @@ interface FeedProps {
   isBookmarked: (feedId: string, postIndex: number) => string | null
   onBookmarkToggle: (feedId: string, postIndex: number, post: FeedPost) => void
   getAnnotation?: (feedId: string, postIndex: number) => string | null
-  onAnnotationSave?: (feedId: string, postIndex: number, body: string) => void
+  onAnnotationSave?: (feedId: string, postIndex: number, body: string) => void | Promise<unknown>
   onAnnotationDelete?: (feedId: string, postIndex: number) => void
   onPostClick?: (postIndex: number) => void
   onPersonaClick?: (key: string) => void

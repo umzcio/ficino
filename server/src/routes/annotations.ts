@@ -7,6 +7,8 @@ import { toIsoformat } from '../db/time.js';
 import { HttpError } from '../http/errors.js';
 import { body, params, pyInt } from '../http/validate.js';
 import { LIMITS } from '../shared/constants.js';
+import { ANNOTATIONS_LIST_BYTES, MAX_ANNOTATION_CHARS } from '../shared/inputLimits.js';
+import { pyLen } from '../shared/pystr.js';
 
 const pathSchema = z.object({ feed_id: z.string(), post_index: pyInt });
 const upsertSchema = z.object({ body: z.string() });
@@ -17,11 +19,21 @@ export function annotationsRoutes(): Hono<AppEnv> {
 
   r.get('/', async (c) => {
     const { sql } = c.var.deps;
+    // Newest first, each body cut to the cap (a row stored before it may be longer), and only as many rows as fit
+    // ANNOTATIONS_LIST_BYTES of text: what one request reads and sends is bounded whatever is stored.
     const rows = await sql`
-      SELECT id, feed_id, post_index, body, created_at, updated_at
-      FROM annotations WHERE user_id = ${c.var.user.id}
-      ORDER BY updated_at DESC
-      LIMIT ${LIMITS.ANNOTATIONS}`;
+      SELECT id, feed_id, post_index, body, created_at, updated_at FROM (
+        SELECT id, feed_id, post_index, body, created_at, updated_at,
+               sum(octet_length(body)) OVER (ORDER BY updated_at DESC, id) AS running
+        FROM (
+          SELECT id, feed_id, post_index, left(body, ${MAX_ANNOTATION_CHARS}) AS body, created_at, updated_at
+          FROM annotations WHERE user_id = ${c.var.user.id}
+          ORDER BY updated_at DESC, id
+          LIMIT ${LIMITS.ANNOTATIONS}
+        ) newest
+      ) budgeted
+      WHERE running <= ${ANNOTATIONS_LIST_BYTES}
+      ORDER BY updated_at DESC, id`;
     return c.json(
       rows.map((x) => ({
         id: String(x.id),
@@ -38,7 +50,7 @@ export function annotationsRoutes(): Hono<AppEnv> {
     const { sql } = c.var.deps;
     const { feed_id, post_index } = c.req.valid('param');
     const [row] = await sql`
-      SELECT id, body, created_at, updated_at FROM annotations
+      SELECT id, left(body, ${MAX_ANNOTATION_CHARS}) AS body, created_at, updated_at FROM annotations
       WHERE user_id = ${c.var.user.id} AND feed_id = ${feed_id} AND post_index = ${post_index}`;
     if (!row) throw new HttpError(404, 'No annotation');
     return c.json({
@@ -56,6 +68,9 @@ export function annotationsRoutes(): Hono<AppEnv> {
     const { feed_id, post_index } = c.req.valid('param');
     const text = c.req.valid('json').body.trim();
     if (!text) throw new HttpError(400, 'Annotation body cannot be empty');
+    if (pyLen(text) > MAX_ANNOTATION_CHARS) {
+      throw new HttpError(422, `Annotation is too long (at most ${MAX_ANNOTATION_CHARS} characters)`);
+    }
     const [row] = await sql`
       INSERT INTO annotations (user_id, feed_id, post_index, body)
       VALUES (${c.var.user.id}, ${feed_id}, ${post_index}, ${text})

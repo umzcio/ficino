@@ -2,6 +2,7 @@
 import type { ProviderConfig } from '../providers/config.js';
 import type { ProviderDeps } from '../providers/deps.js';
 import { generateText } from '../providers/llm.js';
+import { MAX_AUTHOR_CHARS, MAX_TITLE_CHARS, oneLine } from '../shared/cite.js';
 import { fenceUntrusted } from '../shared/sanitize.js';
 import { pySlice, pyStr, pyStrip } from '../shared/pystr.js';
 
@@ -80,12 +81,14 @@ function parseMetadata(raw: string): PaperMetadata | null {
     if (y !== null && y >= 1800 && y <= 2100) year = y;
   }
 
+  // Deliberate change 34: each author and the title on one line and capped (oneLine): they are the model's echo of
+  // paper text, and every post citing the paper copies them.
   const authors = Array.isArray(data.authors)
-    ? data.authors.filter((a) => truthy(a) && pyStrip(pyStr(a))).map((a) => pyStrip(pyStr(a)))
+    ? data.authors.filter((a) => truthy(a) && pyStrip(pyStr(a))).map((a) => oneLine(pyStr(a), MAX_AUTHOR_CHARS))
     : [];
 
   return {
-    title: truthy(data.title) ? pyStr(data.title) : null,
+    title: truthy(data.title) ? oneLine(pyStr(data.title), MAX_TITLE_CHARS) || null : null,
     authors,
     year,
     doi: truthy(data.doi) && data.doi !== 'null' ? pyStr(data.doi) : null,

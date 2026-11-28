@@ -58,3 +58,21 @@ export function formBomb(depth: number, fanout: number, leaf: string): Uint8Arra
   pdf.insertPage(-1, pdf.addPage([0, 0, 612, 792], 0, { XObject: { X: inner } }, '/X Do'));
   return save(pdf);
 }
+
+/**
+ * A text line `# ` plus `headingChars` glyphs, drawn in a 0.002 pt font so it fits on the page (the markdown pass
+ * keeps it as a `#` line, which the chunker reads as a heading), then `pages` pages of `linesPerPage` lines of
+ * short sentences in 1 pt Helvetica: one long section that splits into many chunks.
+ */
+export function longHeadingPaper(headingChars: number, pages: number, linesPerPage = 40): Uint8Array {
+  const pdf = new mupdf.PDFDocument();
+  const font = pdf.addSimpleFont(new mupdf.Font('Helvetica'));
+  const line = "(Alpha beta gamma delta. Alpha beta gamma delta. Alpha beta gamma delta. Alpha beta gamma delta.) '";
+  const body = `/F1 1 Tf ${Array<string>(linesPerPage).fill(line).join(' ')}`;
+  for (let i = 0; i < pages; i++) {
+    const heading = i === 0 ? `/F1 0.002 Tf (# ${'a'.repeat(headingChars)}) Tj ` : '';
+    const contents = `BT 1.2 TL 10 780 Td ${heading}${body} ET`;
+    pdf.insertPage(-1, pdf.addPage([0, 0, 612, 792], 0, { Font: { F1: font } }, contents));
+  }
+  return save(pdf);
+}

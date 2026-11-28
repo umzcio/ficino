@@ -4,6 +4,7 @@ import { chunkMarkdown } from '../../src/ingest/chunker.js';
 import { closePdf, cropPage, openPdf, PdfLimitError, PdfOpenError, renderPage } from '../../src/ingest/pdf.js';
 import { openIsolatedPdf } from '../../src/ingest/pdfIsolated.js';
 import { localPdfSession } from '../../src/ingest/pdfSession.js';
+import { MAX_SECTION_CHARS } from '../../src/shared/section.js';
 import { formBomb, glyphPages } from '../helpers/pdfBombs.js';
 
 const fixture = (name: string): string => new URL(`../fixtures/${name}`, import.meta.url).pathname;
@@ -134,6 +135,21 @@ describe('openIsolatedPdf (PDF work in a worker thread)', () => {
     } finally {
       await pdf.close();
       closePdf(doc);
+    }
+  });
+
+  // Security review: a huge heading's name was copied onto every chunk the thread posts back to this thread.
+  it('posts capped section names back from the thread, however long the heading', async () => {
+    const body = Array.from({ length: 9000 }, (_, i) => `Line ${i} says something plain.`).join(' ');
+    const md = `## ${'H'.repeat(199_000)}\n\n${body}`;
+    const pdf = await openIsolatedPdf(SAMPLE);
+    try {
+      const chunks = await pdf.chunkMarkdown(md, 100, 10_000);
+      expect(chunks.length).toBeGreaterThan(500);
+      expect(new Set(chunks.map((c) => c.section))).toEqual(new Set(['h'.repeat(MAX_SECTION_CHARS)]));
+      expect(chunks).toEqual(chunkMarkdown(md, 100, 10_000));
+    } finally {
+      await pdf.close();
     }
   });
 

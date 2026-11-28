@@ -3,6 +3,7 @@ import { pino } from 'pino';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../../src/config.js';
 import type { JobQueue } from '../../src/jobs/queue.js';
+import { MAX_SECTION_CHARS, POST_SOURCE_CONTENT_CHARS } from '../../src/shared/section.js';
 import { client, testApp } from '../helpers/client.js';
 import { resetDb, seedUsers, testSql, USER_A_ID, USER_B_ID, type Seeded } from '../helpers/db.js';
 import { testBoss, testQueue } from '../helpers/queue.js';
@@ -255,6 +256,21 @@ describe('GET /user-posts', () => {
       const r = await as(u).get(`/user-posts/${p}`);
       expect([r.status, (await r.json()).detail]).toEqual([404, 'Post not found']);
     }
+  });
+});
+
+// Security review: sources stored before section names were capped can carry a section of any length.
+describe('GET /user-posts bounds stored sources', () => {
+  it('cuts each source section and content in the list and the detail; the row is unchanged', async () => {
+    const id = await newPost();
+    const huge = { chunk_id: 'c1', paper_id: 'p1', paper_title: 'T', section: 'é'.repeat(150_000), content: 'w'.repeat(5000), score: 1 };
+    const plain = { chunk_id: 'c2', paper_id: 'p1', paper_title: 'T', section: 'results', content: 'ok', score: 0.5 };
+    await sql`UPDATE user_posts SET sources = ${sql.json([huge, plain] as never)} WHERE id = ${id}`;
+    const want = [{ ...huge, section: 'é'.repeat(MAX_SECTION_CHARS), content: 'w'.repeat(POST_SOURCE_CONTENT_CHARS) }, plain];
+    expect((await (await as().get('/user-posts')).json())[0].sources).toEqual(want);
+    expect((await (await as().get(`/user-posts/${id}`)).json()).sources).toEqual(want);
+    const [row] = await sql`SELECT sources FROM user_posts WHERE id = ${id}`;
+    expect(row!.sources).toEqual([huge, plain]);
   });
 });
 

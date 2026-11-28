@@ -339,10 +339,12 @@ export function DangerButton({ label, onConfirm }: { label: string; onConfirm: (
   )
 }
 
-export function EditableField({ label, value, prefix, onSave }: {
+export function EditableField({ label, value, prefix, maxLength, onSave }: {
   label: string
   value: string
   prefix?: string
+  /** Longest value saved, prefix included (the server's limit for the field). */
+  maxLength?: number
   onSave: (v: string) => void
 }) {
   const [editing, setEditing] = useState(false)
@@ -356,6 +358,7 @@ export function EditableField({ label, value, prefix, onSave }: {
     let cleaned = local.trim()
     if (prefix && cleaned.startsWith(prefix)) cleaned = cleaned.slice(prefix.length)
     if (prefix === '@') cleaned = cleaned.replace(/[^a-zA-Z0-9_]/g, '')
+    if (maxLength !== undefined) cleaned = Array.from(cleaned).slice(0, maxLength - (prefix?.length ?? 0)).join('')
     const final = prefix ? `${prefix}${cleaned}` : cleaned
     if (final !== value && cleaned) {
       onSave(final)
@@ -370,6 +373,7 @@ export function EditableField({ label, value, prefix, onSave }: {
         type="text"
         value={local}
         onChange={(e) => setLocal(e.target.value)}
+        maxLength={maxLength}
         onBlur={doSave}
         onKeyDown={(e) => { if (e.key === 'Enter') doSave(); if (e.key === 'Escape') setEditing(false) }}
         autoFocus

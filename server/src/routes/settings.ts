@@ -17,6 +17,8 @@ import {
 } from '../settings/schema.js';
 import { resolveUserSettings } from '../settings/resolve.js';
 import { loadStoredSettings } from '../settings/stored.js';
+import { checkMergedSetting, checkSettingValue, SettingValueError } from '../settings/validate.js';
+import { pySlice } from '../shared/pystr.js';
 import type { Sql } from '../db/sql.js';
 
 /** Python int()/float() semantics for a JSON value; throws on failure. */
@@ -49,6 +51,21 @@ export function coercePy(kind: 'int' | 'float', v: unknown): number {
 const fmtBound = (kind: 'int' | 'float', n: number) => (kind === 'float' && Number.isInteger(n) ? n.toFixed(1) : String(n));
 
 const updateBody = z.object({ settings: z.record(z.string(), z.unknown()) });
+
+/** Dropped or locked key names a warning lists: the first few, each cut short (a request can carry many). */
+const LOGGED_KEYS = 20;
+const LOGGED_KEY_CHARS = 64;
+const forLog = (keys: string[]) => keys.slice(0, LOGGED_KEYS).map((k) => pySlice(k, 0, LOGGED_KEY_CHARS));
+
+/** `checkSettingValue` / `checkMergedSetting` as a 422 naming the rule. */
+function asUnprocessable<T>(f: () => T): T {
+  try {
+    return f();
+  } catch (e) {
+    if (e instanceof SettingValueError) throw new HttpError(422, e.message);
+    throw e;
+  }
+}
 
 function redact(d: Settings): Settings {
   const out: Settings = {};
@@ -99,19 +116,29 @@ export function settingsRoutes(): Hono<AppEnv> {
         }
         filtered[key] = coerced;
       } else {
-        filtered[key] = value;
+        // Deliberate change 38: every other value follows its key's rule (type, enum, length, members).
+        filtered[key] = asUnprocessable(() => checkSettingValue(key, value));
       }
     }
-    if (dropped.length) logger.warn({ keys: dropped, user_id: c.var.user.id }, 'settings_dropped_unknown_keys');
+    if (dropped.length) {
+      logger.warn(
+        { keys: forLog(dropped), dropped_count: dropped.length, user_id: c.var.user.id },
+        'settings_dropped_unknown_keys',
+      );
+    }
     if (locked.length) {
       logger.warn({ keys: locked, user_id: c.var.user.id }, 'settings_dropped_provider_override_on_public_deployment');
     }
 
     const existing = await sql.begin(async (tx) => {
+      // The stored row as the reader keeps it (known keys, well-formed values), so a write also sheds what a row
+      // stored before the rules held beyond them.
       const cur = await loadStoredSettings(tx, c.var.user.id, { lock: true });
       for (const [key, value] of Object.entries(filtered)) {
         const base = cur[key];
-        cur[key] = isDict(base) && isDict(value) ? { ...base, ...value } : value;
+        const next = isDict(base) && isDict(value) ? { ...base, ...value } : value;
+        asUnprocessable(() => checkMergedSetting(key, next));
+        cur[key] = next;
       }
       await tx`
         INSERT INTO user_settings (user_id, settings, updated_at)

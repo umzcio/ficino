@@ -2,6 +2,8 @@
 import type { Sql } from '../db/sql.js';
 import type { JobContext } from '../jobs/context.js';
 import { STUB_USER_ID } from '../shared/constants.js';
+import { MAX_LIKE_LABEL_CHARS, PREFERENCE_LIKES } from '../shared/inputLimits.js';
+import { MAX_CITE_CHARS, MAX_TITLE_CHARS } from '../shared/cite.js';
 import { pyRound } from '../shared/pystr.js';
 import type { WorkerDeps } from '../worker/handlers.js';
 
@@ -42,14 +44,23 @@ export async function computePreferences(
   const uid = data.user_id || STUB_USER_ID;
   const log = deps.logger.child({ user_id: uid });
 
+  // Deliberate change 38: the PREFERENCE_LIKES most recent likes, oldest first, each label cut to its cap (a row
+  // stored before the cap may be longer), so the job's memory and the stored weights are bounded. total_likes still
+  // counts every like.
   const likes = await sql<
     { feed_id: string; post_index: number; persona_key: string | null; post_type: string | null; category: string | null }[]
   >`
-    SELECT ul.feed_id, ul.post_index, ul.persona_key, ul.post_type, ul.category, ul.liked_at
-    FROM user_likes ul
-    WHERE ul.user_id = ${uid}`;
-
-  const total = likes.length;
+    SELECT feed_id, post_index, persona_key, post_type, category FROM (
+      SELECT ul.id, ul.feed_id, ul.post_index, left(ul.persona_key, ${MAX_LIKE_LABEL_CHARS}) AS persona_key,
+             left(ul.post_type, ${MAX_LIKE_LABEL_CHARS}) AS post_type,
+             left(ul.category, ${MAX_LIKE_LABEL_CHARS}) AS category, ul.liked_at
+      FROM user_likes ul
+      WHERE ul.user_id = ${uid}
+      ORDER BY ul.liked_at DESC NULLS LAST, ul.id DESC
+      LIMIT ${PREFERENCE_LIKES}
+    ) recent
+    ORDER BY liked_at ASC NULLS FIRST, id ASC`;
+  const [{ n: total }] = await sql<{ n: number }[]>`SELECT count(*)::int AS n FROM user_likes WHERE user_id = ${uid}`;
   if (total < MIN_LIKES_THRESHOLD) {
     const preferences: Preferences = {
       persona_weights: {},
@@ -65,9 +76,14 @@ export async function computePreferences(
   }
 
   const annotated = new Set<string>();
+  // Only the annotations of the likes weighed above are looked up.
   const annotationRows = await sql<{ feed_id: string; post_index: number }[]>`
-    SELECT DISTINCT feed_id, post_index FROM annotations
-    WHERE user_id = ${uid}`;
+    SELECT DISTINCT a.feed_id, a.post_index FROM annotations a
+    WHERE a.user_id = ${uid} AND (a.feed_id, a.post_index) IN (
+      SELECT ul.feed_id, ul.post_index FROM user_likes ul
+      WHERE ul.user_id = ${uid}
+      ORDER BY ul.liked_at DESC NULLS LAST, ul.id DESC
+      LIMIT ${PREFERENCE_LIKES})`;
   for (const row of annotationRows) annotated.add(`${String(row.feed_id)}|${row.post_index}`);
 
   const personaCounts = new Map<string, number>();
@@ -101,19 +117,26 @@ export async function computePreferences(
   return preferences;
 }
 
-/** Unique paper_ref values and sources[*].paper_title values of liked posts, extracted in SQL. */
+/**
+ * Unique paper_ref values and sources[*].paper_title values of liked posts, extracted in SQL: the posts of the
+ * PREFERENCE_LIKES most recent likes, each value cut to the cap new posts are written with (deliberate change 38).
+ */
 async function getLikedPaperTitles(sql: Sql, userId: string): Promise<string[]> {
   const rows = await sql<{ ref: string | null; title: string | null }[]>`
-    WITH liked_posts AS (
+    WITH recent_likes AS (
+      SELECT feed_id, post_index FROM user_likes
+      WHERE user_id = ${userId}
+      ORDER BY liked_at DESC NULLS LAST, id DESC
+      LIMIT ${PREFERENCE_LIKES}
+    ), liked_posts AS (
       SELECT f.posts->ul.post_index AS post
-      FROM user_likes ul
+      FROM recent_likes ul
       JOIN feeds f ON f.id = ul.feed_id
-      WHERE ul.user_id = ${userId}
-        AND ul.post_index >= 0
+      WHERE ul.post_index >= 0
         AND ul.post_index < jsonb_array_length(f.posts)
     )
-    SELECT post->>'paper_ref' AS ref,
-           src->>'paper_title' AS title
+    SELECT left(post->>'paper_ref', ${MAX_CITE_CHARS}) AS ref,
+           left(src->>'paper_title', ${MAX_TITLE_CHARS}) AS title
     FROM liked_posts
     LEFT JOIN LATERAL jsonb_array_elements(
       COALESCE(post->'sources', '[]'::jsonb)

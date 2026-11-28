@@ -1,5 +1,6 @@
 import pino from 'pino';
 import { describe, expect, it } from 'vitest';
+import { loadConfig } from '../../src/config.js';
 import { allowedHostSet } from '../../src/http/allowedHosts.js';
 import { normalizeHost } from '../../src/shared/host.js';
 import { client, testApp } from '../helpers/client.js';
@@ -86,6 +87,23 @@ describe('host allow-list (DNS rebinding)', () => {
     expect((await c.get('/health', { headers: { host: FOREIGN } })).status).toBe(421);
   });
 
+  it('with the default config, the former hosted-service names get 421 and their origins no CORS headers', async () => {
+    const d = loadConfig({ ENVIRONMENT: 'production' });
+    const c = client(testApp({ config: { environment: 'production', corsOrigins: d.corsOrigins, allowedHosts: d.allowedHosts } }));
+    for (const host of ['ficino.ai', 'ficino.app', 'ficino.app:443']) {
+      expect((await c.get('/health', { headers: { host } })).status, host).toBe(421);
+    }
+    for (const origin of ['https://ficino.app', 'https://ficino.ai']) {
+      const r = await c.get('/health', { headers: { origin } });
+      expect(r.status).toBe(200);
+      expect(r.headers.get('access-control-allow-origin'), origin).toBeNull();
+      const pre = await c.send('OPTIONS', '/settings', undefined, {
+        headers: { origin, 'Access-Control-Request-Method': 'POST' },
+      });
+      expect(pre.headers.get('access-control-allow-origin'), origin).toBeNull();
+    }
+  });
+
   it('ALLOWED_HOSTS=* turns the check off', async () => {
     const c = client(testApp({ config: { allowedHosts: '*' } }));
     expect((await c.get('/health', { headers: { host: FOREIGN } })).status).toBe(200);
@@ -116,6 +134,26 @@ describe('allowedHostSet', () => {
   it('adds the dev origins in development', () => {
     const set = allowedHostSet({ allowedHosts: [], corsOrigins: [], environment: 'development' });
     expect(set?.has('localhost')).toBe(true);
+  });
+
+  const LOOPBACK = ['127.0.0.1', '::1', 'localhost'];
+  const fromEnv = (env: Record<string, string>) => [...(allowedHostSet(loadConfig({ ENVIRONMENT: 'production', ...env })) ?? [])].sort();
+
+  it('unset or blank CORS_ORIGINS and ALLOWED_HOSTS allow only loopback names', () => {
+    expect(fromEnv({})).toEqual(LOOPBACK);
+    expect(fromEnv({ CORS_ORIGINS: '', ALLOWED_HOSTS: '' })).toEqual(LOOPBACK);
+    expect([...(allowedHostSet(loadConfig({ ENVIRONMENT: 'development' })) ?? [])].sort()).toEqual(LOOPBACK);
+  });
+
+  it('the shipped example value (http://localhost:8080) and the e2e origin allow only loopback names', () => {
+    expect(fromEnv({ CORS_ORIGINS: 'http://localhost:8080' })).toEqual(LOOPBACK);
+    expect(fromEnv({ CORS_ORIGINS: 'http://localhost:3070' })).toEqual(LOOPBACK);
+  });
+
+  it('an operator-set origin and ALLOWED_HOSTS name are allowed', () => {
+    expect(fromEnv({ CORS_ORIGINS: 'https://ficino.lab.test', ALLOWED_HOSTS: 'api.lab.test' })).toEqual(
+      [...LOOPBACK, 'api.lab.test', 'ficino.lab.test'].sort(),
+    );
   });
 
   it('is null (no check) for *', () => {

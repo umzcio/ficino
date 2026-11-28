@@ -156,6 +156,21 @@ test('the env example names only variables the server reads, and every one it re
   assert.equal(existsSync(join(REPO, '.env.secrets.example')), false);
 });
 
+// The api answers to the hostnames of CORS_ORIGINS and ALLOWED_HOSTS (its DNS-rebinding guard), so an install made
+// from the unchanged example must name only loopback hosts there.
+test('the env example puts only loopback names on the api Host allow-list', () => {
+  const raw = readFileSync(join(REPO, '.env.example'), 'utf8');
+  const active = (k) => [...raw.matchAll(new RegExp(`^${k}=(.*)$`, 'gm'))].map((m) => m[1]);
+  const loopback = new Set(['localhost', '127.0.0.1', '[::1]']);
+  const cors = active('CORS_ORIGINS');
+  assert.equal(cors.length, 1, 'CORS_ORIGINS is set once, uncommented');
+  for (const origin of cors[0].split(',').map((s) => s.trim()).filter(Boolean)) {
+    assert.ok(loopback.has(new URL(origin).hostname), `${origin} is not a loopback origin`);
+  }
+  for (const v of active('ALLOWED_HOSTS')) assert.equal(v.trim(), '', 'ALLOWED_HOSTS stays empty in the example');
+  assert.doesNotMatch(raw, /^CORS_ORIGINS=.*\.example\b/m);
+});
+
 test('the postgres env example holds only the password', () => {
   const raw = readFileSync(join(REPO, 'postgres.env.example'), 'utf8');
   assert.deepEqual(envKeys(raw), ['POSTGRES_PASSWORD']);

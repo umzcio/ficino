@@ -1,7 +1,9 @@
 // Port of the per-slot helpers in worker/tasks/persona_tasks.py (ENGAGEMENT_RANGES :38-49, the slot loop :539-830).
 import type { Logger } from 'pino';
 import { type Rng, choice, randInt } from '../shared/random.js';
+import { MAX_CITE_CHARS, oneLine } from '../shared/cite.js';
 import { pySlice, pyStr } from '../shared/pystr.js';
+import { sanitizeInline } from '../shared/sanitize.js';
 import { validatePostShape } from './llmPost.js';
 import { assignPostCategory, buildPostSources, buildShortCite } from './personas.js';
 import type { Chunk, FeedFigure, Persona, Personas, Post } from './types.js';
@@ -128,15 +130,27 @@ export function logFigureSkip(log: Logger, persona: string, meta: Persona | unde
   );
 }
 
-/** The "PRIOR POSTS" lines build_post_prompt renders (:721-730). Soft-deleted posts are excluded. */
+/** Longest paper_ref a PRIOR POSTS line quotes, in code points (sanitizeInline adds an ellipsis past it). */
+const PRIOR_REF_CHARS = 120;
+/** Longest handle a PRIOR POSTS line shows. */
+const PRIOR_HANDLE_CHARS = 60;
+/** Longest PRIOR POSTS line: buildPostPrompt cuts any line to this (plus an ellipsis); every line built here fits. */
+export const PRIOR_POST_LINE_CHARS = 300;
+
+/**
+ * The "PRIOR POSTS" lines build_post_prompt renders (:721-730). Soft-deleted posts are excluded. Deliberate change 34:
+ * the paper_ref (a paper's title or file name when it has no usable author) and the content (model output a paper
+ * can steer) go into the prompt as instruction-level text, so each passes through sanitizeInline with a short cap
+ * (one line, no role marker, no fence tag); Python put them in raw, with only the content's newlines replaced.
+ */
 export function priorPostsSummary(posts: Post[], personas: Personas): string[] {
   const out: string[] = [];
   for (const p of posts) {
     if (truthy(p.deleted)) continue;
     const pers = Object.hasOwn(p, 'persona') ? p.persona : 'unknown';
-    const pref = truthy(p.paper_ref) ? pyStr(p.paper_ref) : '';
-    const content = pySlice(truthy(p.content) ? pyStr(p.content) : '', 0, 90).replaceAll('\n', ' ');
-    const handle = personas.get(pyStr(pers))?.handle ?? `@${pyStr(pers)}`;
+    const pref = truthy(p.paper_ref) ? sanitizeInline(pyStr(p.paper_ref), PRIOR_REF_CHARS) : '';
+    const content = sanitizeInline(pySlice(truthy(p.content) ? pyStr(p.content) : '', 0, 90), 90);
+    const handle = sanitizeInline(personas.get(pyStr(pers))?.handle ?? `@${pyStr(pers)}`, PRIOR_HANDLE_CHARS);
     out.push(`${handle} on ${pref}: ${content}…`);
   }
   return out;
@@ -184,12 +198,21 @@ export function attachFigure(post: Post, figure: FeedFigure): void {
 }
 
 /**
+ * A string paper_ref on one line and at most `MAX_CITE_CHARS` (deliberate change 34). buildShortCite's cite already
+ * is; this also bounds one taken from a figure's paper title or kept from the model's reply.
+ */
+function boundPaperRef(post: Post): void {
+  if (typeof post.paper_ref === 'string') post.paper_ref = oneLine(post.paper_ref, MAX_CITE_CHARS);
+}
+
+/**
  * The tail shared by generate_feed, regenerate_post and generate_chapter once a post has its persona, post_type, id
  * and time: cite, figure, sources, category, engagement defaults, shape validation.
  */
 export function groundPost(rng: Rng, post: Post, o: GroundPostOpts): Post {
   if (o.chunks.length > 0) post.paper_ref = buildShortCite(o.chunks[0]!);
   if (o.figure) attachFigure(post, o.figure);
+  boundPaperRef(post);
   post.sources = buildPostSources(o.chunks);
   post.category = assignPostCategory(o.personaKey, post.post_type as string);
   if (truthy(o.tabCategory)) post.category = o.tabCategory;

@@ -4,9 +4,10 @@ import { z } from 'zod';
 import type { AppEnv } from '../app.js';
 import { HttpError } from '../http/errors.js';
 import { recordAudit } from '../audit.js';
-import { ipRateLimit } from '../http/rateLimit.js';
+import { clientIp, ipRateLimit, rateLimitSubject } from '../http/rateLimit.js';
 import { body } from '../http/validate.js';
 import { getUserBasic, SESSION_COOKIE } from './currentUser.js';
+import { beginLoginAttempt } from './loginThrottle.js';
 import { hashPassword, verifyPassword } from './passwords.js';
 import { createSession, deleteSession, SESSION_TTL_SECONDS } from './sessions.js';
 
@@ -88,12 +89,15 @@ export function basicRoutes(): Hono<AppEnv> {
   });
 
   r.post('/login', ipRateLimit('login', 5, 900), body(loginBody), async (c) => {
-    const { sql } = c.var.deps;
+    const { sql, logger } = c.var.deps;
     const { email, password } = c.req.valid('json');
 
+    // Per account as well as per client: guesses at one account from many clients are bounded too.
+    const attempt = await beginLoginAttempt(sql, logger, email, rateLimitSubject(clientIp(c) ?? 'unknown'));
     const [row] = await sql`SELECT id, password_hash FROM users WHERE email = ${email}`;
     const ok = await verifyPassword(password, row?.password_hash ?? null);
     if (!row || !ok) throw new HttpError(401, 'Invalid email or password');
+    await attempt.succeeded();
 
     const userId = String(row.id);
     setSessionCookie(c, await createSession(sql, userId));

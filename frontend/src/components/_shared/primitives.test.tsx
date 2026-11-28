@@ -3,7 +3,8 @@
 // runDangerConfirm helper in the node environment.
 import { describe, it, expect, afterEach } from 'vitest'
 import { render, screen, fireEvent, cleanup } from '@testing-library/react'
-import { DangerButton } from './primitives'
+import { DangerButton, EditableField } from './primitives'
+import { vi } from 'vitest'
 
 afterEach(cleanup)
 
@@ -34,5 +35,30 @@ describe('DangerButton', () => {
     expect(screen.queryByText('Done')).toBeNull()
     // Confirm stays available so the user can retry.
     expect(screen.getByRole('button', { name: 'Confirm' })).toBeTruthy()
+  })
+})
+
+describe('EditableField maxLength (security review)', () => {
+  function edit(props: { prefix?: string; value: string }) {
+    const onSave = vi.fn()
+    render(<EditableField label="Handle" maxLength={10} onSave={onSave} {...props} />)
+    fireEvent.click(screen.getByRole('button'))
+    const input = screen.getByRole('textbox') as HTMLInputElement
+    return { input, onSave }
+  }
+
+  it('bounds the input and the saved value, prefix included', () => {
+    const { input, onSave } = edit({ prefix: '@', value: '@you' })
+    expect(input.maxLength).toBe(10)
+    fireEvent.change(input, { target: { value: 'abcdefghijklmnop' } })
+    fireEvent.blur(input)
+    expect(onSave).toHaveBeenCalledWith('@abcdefghi')
+  })
+
+  it('cuts by code points without a prefix', () => {
+    const { input, onSave } = edit({ value: 'You' })
+    fireEvent.change(input, { target: { value: '😀'.repeat(12) } })
+    fireEvent.blur(input)
+    expect(onSave).toHaveBeenCalledWith('😀'.repeat(10))
   })
 })

@@ -407,6 +407,193 @@ TS-only, self-host stack; pre-existing host-specific values in older docs were r
       `DETECT_CONCURRENCY` stays 4: with the cap a reply takes at most about 45-90 s, so the fourth request queued in
       a single-slot server still finishes inside its 300 s timeout.
 
+32. **Section names are capped, and readers of stored chunks bound what they copy and return** (security review).
+    Python's `detect_sections` used a heading line of any length as the section name, and every chunk of the
+    section repeats it. A heading near `MAX_PAGE_CHARS` (a `#` text line in a tiny font, or a line at 1.5x the body
+    size) followed by text that splits into thousands of chunks gave thousands of copies of it: in the chunk array
+    the PDF thread posts to the main thread, in each `INSERT` batch and in `chunks.section`, and again in every post
+    source and API response that copies it. The changes (`MAX_SECTION_CHARS` = 200 code points and
+    `boundPostSources` in `server/src/shared/section.ts`):
+    - `chunkMarkdown` (`server/src/ingest/chunker.ts`) cuts a heading's section name to `MAX_SECTION_CHARS` code
+      points after lower-casing (never splitting a surrogate pair), for PDF and vision text alike. The chunk array,
+      the thread-to-main message and the stored rows are then bounded by the text itself plus `MAX_PAPER_CHUNKS`
+      times the cap. Names that match a known section (`results`, `references`, ...) are unchanged, and so is every
+      name of 200 code points or fewer; the chunker goldens (longest name under 40) are unchanged.
+    - `buildPostSources` (`server/src/feed/personas.ts`) cuts a string `section` to the same cap before it is
+      persisted on a generated post or an Archivist reply (`null` and the `unknown` default are unchanged).
+    - Responses bound values independently of what is stored, since rows written before the cap keep their full
+      name: `GET /search` returns `left(section, 200)`; `GET /feed`, `GET /feed/:id`, the persona activity route's
+      parent posts (all through `presentStoredPosts`) and `GET /user-posts`, `GET /user-posts/:id` return each
+      object source with a string `section` cut to 200 and a string `content` cut to 300 code points (the length
+      `buildPostSources` has always written). Other keys, non-object elements and a non-list `sources` pass through,
+      and the stored rows are not changed.
+    - `check_contradictions` (`server/src/tasks/alerts.ts`) reads only what it uses: the `content` of the new
+      paper's first 8 kept chunks (no `section`), and for the other papers the `content` of each one's first 8 kept
+      chunks, in one `LATERAL ... LIMIT 8` query. Python read every chunk of up to 8 other papers, sections
+      included, and then kept 8 of each; the pairs sampled are the same.
+
+33. **Chunks are capped at `MAX_CHUNK_CHARS`, and the prompt sanitizers read a bounded window** (security review).
+    The role-marker pattern (`server/src/shared/sanitize.ts`, ported from Python's) lets a marker's leading
+    decoration (whitespace and `> * _ # -`) span lines, so from every line start in a long run of decoration-only or
+    blank lines it rescanned the rest of the run: quadratic, about 30 s for a 200,000-character page. Python split an
+    over-budget paragraph only at sentence punctuation, so such a page became one chunk, and `fenceUntrusted` and
+    `sanitizeInline` ran their passes over the whole text before truncating it, in the API (reply grounding) and the
+    worker (feed, summary, Archivist, contradiction prompts). The changes:
+    - The role-marker pattern skips a line start whose previous line is decoration only (the attempt from that line
+      start already covered the same run), so it is linear. What it strips is unchanged, checked against the old
+      pattern on 20,000 seeded inputs; the sanitize tests and the prompt goldens are unchanged.
+    - `fenceUntrusted` and `sanitizeInline` run their passes on at most `inputWindow(maxLen)` code points
+      (`2 * maxLen + 1024`: 17,024 for a fenced block, 1,424 for a 200-character header field). For ordinary text the
+      output is the one the whole text gave. Text longer than the window always ends with the truncation suffix
+      (`… [truncated]`, or `…` inline), even when what the passes removed (a long decoration run before a marker)
+      leaves it under `maxLen`; a fence tag cut off by the window's end has its bracket escaped as the whole tag
+      would have.
+    - `chunkMarkdown` (`server/src/ingest/chunker.ts`) cuts a chunk longer than `MAX_CHUNK_CHARS` (32,000 code points)
+      into consecutive pieces of that size (never splitting a surrogate pair), each its own chunk with its own index
+      and token count, counted against `MAX_PAPER_CHUNKS`; a piece that is only whitespace is left out. Python kept
+      such a chunk whole. Only a sentence longer than the token budget can reach the cap (a 4,000-token chunk of prose,
+      the largest `chunk_max_tokens`, is under 20,000 code points), and the chunker goldens are unchanged. Chunks
+      stored before the cap keep their length; the window above bounds what the prompts read from them.
+    - Two regexes on model replies had the same shape and are now linear with the same results: the
+      whitespace-before-comma tidy in `validateCitations` (`server/src/conversations/archivist.ts`) starts a match
+      only at the start of a whitespace run, and `classifyContradiction` drops trailing dots with a scan.
+
+34. **Citation text is one bounded line, and persona prompts sanitize prior posts and the quoted excerpt** (security
+    review). Python's metadata extractor stored the model's title and authors as echoed, any length and line count;
+    `_build_short_cite` copied the title (or, with no title, the upload's file name) onto every post citing a paper
+    with no usable author line, and `build_post_prompt` quoted each earlier post's `paper_ref`, and the first 90
+    characters of its content, in the PRIOR POSTS section outside any `<untrusted>` fence, so paper text could read as
+    instructions to later persona calls. The quote template's `quoting_content` likewise carried 150 characters of the
+    quoted post with only JSON escaping. The changes (`oneLine`, `MAX_TITLE_CHARS` = 300, `MAX_AUTHOR_CHARS` = 200 and
+    `MAX_CITE_CHARS` = 320 code points in `server/src/shared/cite.ts`):
+    - `extractMetadata` (`server/src/ingest/metadata.ts`) stores the title and each author on one line (every
+      whitespace run, line breaks included, one space; ends stripped) and cut to its cap with a closing ellipsis. A
+      title blank after that is `null`. Ordinary single-spaced titles and names are unchanged.
+    - `buildShortCite` (`server/src/feed/personas.ts`) puts the author token and the title or file name through the
+      same rule, so a cite is at most about `MAX_TITLE_CHARS` plus its year; a title blank after that falls through to
+      the file name, then `Unknown`. The short-cite goldens are unchanged. `groundPost` (`server/src/feed/slots.ts`)
+      bounds any string `paper_ref` to `MAX_CITE_CHARS`, which also covers one taken from a figure or kept from the
+      model's reply, and a feed figure's `paper_ref` is the bounded title or file name (`server/src/tasks/feed.ts`).
+    - `priorPostsSummary` passes the `paper_ref` (cap 120), the 90-character content excerpt (cap 90) and the handle
+      (cap 60) through `sanitizeInline`, and `buildPostPrompt` passes each PRIOR POSTS line through it again (cap 300),
+      so every line is one line with no role marker or fence tag whoever built it; a line blank after that is dropped.
+      Python only replaced the excerpt's newlines, so a summary line now also differs where the excerpt has a run of
+      whitespace or ends in whitespace. The prompt goldens are unchanged.
+    - The quote template's `quoting_content` is the quoted post's first 150 code points with role markers stripped
+      and fence tags escaped (`scrubUntrusted` in `server/src/shared/sanitize.ts`), then JSON-escaped as before; line
+      breaks are kept, so ordinary text and the quote goldens are unchanged.
+    - The reading-gap alert (`server/src/tasks/alerts.ts`) also matches a paper whose bounded title a cite contains,
+      so a long or multi-line title still matches its post's cite.
+    Titles, authors and `paper_ref` values stored before this keep their text; the prompts sanitize them on the way in.
+35. **`CORS_ORIGINS` has no default, and placeholder names are refused** (security review). Python defaulted
+    `CORS_ORIGINS` to the former hosted service's two origins, and the port kept that default; `.env.example` shipped
+    `https://ficino.example`. Since item 19 every `CORS_ORIGINS` hostname is also a Host name the api answers to, so
+    an install that left the variable unset, or copied the example unchanged, put names it does not own on its
+    DNS-rebinding allow-list, and whoever answers the browser's DNS could point them at the install. The changes
+    (`server/src/config.ts`):
+    - Unset or blank `CORS_ORIGINS` is no origins: outside development the api sends no CORS allow headers to any
+      origin, and the Host allow-list is the loopback names plus `ALLOWED_HOSTS`. In development the dev origins are
+      still added, as before.
+    - An entry of `CORS_ORIGINS` or `ALLOWED_HOSTS` whose host is a reserved documentation name (`example`,
+      `example.com`, `example.net`, `example.org` or a subdomain of one, RFC 2606) stops the api, the worker and the
+      CLIs at start with a message naming the entry and what to set instead. Such a value can only be a placeholder,
+      and refusing it is louder than ignoring it: an `.env` copied from an older example stops with the fix in the
+      message instead of quietly running with a setting that no longer means what it says.
+    - `.env.example` sets `CORS_ORIGINS=http://localhost:8080`, the URL the loopback install is browsed at, whose
+      host is already allowed. The deploy tests check that the example's active `CORS_ORIGINS` names loopback hosts
+      only and that `ALLOWED_HOSTS` stays empty there.
+    A deployment that sets `CORS_ORIGINS` (or `ALLOWED_HOSTS`) to the names it is really reached under, as the
+    tailnet node and the e2e stack do, behaves exactly as before.
+
+36. **Sign-out waits for the server under basic auth** (security review). The frontend's `signOut` ignored a failed
+    `POST /auth/logout` and showed the login page anyway, while the HttpOnly session cookie and its session row stayed
+    valid, so the next person to open the app in that browser profile was signed in as the previous user. The changes
+    (`frontend/src/auth/AuthContext.tsx`, `frontend/src/auth/serverLogout.ts`, the Session section of
+    `frontend/src/components/Settings/AccountTab.tsx`):
+    - The signed-out state is shown only after the server confirmed the logout, or answered 401 (the session is
+      already invalid). The request is retried twice; after a 403 (the CSRF token cookie missing) a GET mints a new
+      token cookie before the retry.
+    - When the logout still fails (offline, a 5xx, a dropped connection), the user stays signed in and the Session
+      section says so in an alert, with a button to try again. The offline data is wiped either way.
+    - The unconfirmed sign-out is remembered in `localStorage` (best-effort) and in memory. It is retried when the
+      browser comes back online, and at the next app start before `/auth/me` is asked: if it still fails there, no
+      session is adopted and the login page says the previous session could not be signed out. A new sign-in or
+      registration clears it, since its cookie replaces the old one.
+    `AUTH_PROVIDER=none` has no sign-out and never sends the request; the server is unchanged.
+
+37. **Login and registration limits count an IPv6 client by its /64, and failed logins are limited per account**
+    (security review). Python keyed the login (5 per 15 minutes) and registration (3 per hour) limits on the full
+    client address and had no per-account limit, and the port kept both. A client given an IPv6 prefix can send each
+    request from a new address, so neither limit applied to it, and guesses at one account spread over many clients
+    were unbounded. The changes (`server/src/http/rateLimit.ts`, `server/src/auth/loginThrottle.ts`,
+    `server/src/auth/basicRoutes.ts`):
+    - `ipRateLimit` keys an IPv6 client on its /64 (`ratelimit:<action>:ip:2001:db8:1:2::/64`); an IPv4-mapped
+      address, dotted or hex, counts as its IPv4 address; IPv4 keys are unchanged. Both `ipRateLimit` routes
+      (login, register) use it. The audit log still records the full address.
+    - `POST /auth/login` also counts each attempt against the account (the trimmed, lower-cased email, stored only as
+      a SHA-256 hash under `ratelimit:login:account:`) before the password is checked, and gives the attempt back when
+      the password matches, so only failures count and concurrent guesses cannot overshoot. More than 10 failures in
+      a 15-minute window answers 429 with the per-client message, for unknown emails exactly as for real ones. The
+      window is fixed from the first failure and attempts while it is reached do not extend it.
+    - A client (IPv4 address or IPv6 /64) that signed in to the account within 30 days is remembered
+      (`ratelimit:login:known:`, a hash of the account and client) and may still reach the password check while the
+      account limit is reached, so a lock set off by others does not keep the owner out from their usual network.
+      Its own guesses stay under the per-client limit and still count against the account.
+    The rows live in `rate_limits` and the hourly prune removes them once their window ends. `AUTH_PROVIDER=none` has
+    no login route and is unchanged.
+
+38. **Upload file names, annotations, bookmarks, like labels and settings values are bounded** (security review).
+    Python stored an upload's multipart file name as sent (any length, line breaks included), stored annotation text,
+    bookmark snapshots and like labels of any size, and let `PUT /settings` store any JSON value under an allowed key,
+    merging objects into the stored row; the list routes, `GET /settings`, the preference job and every job's settings
+    read then loaded all of it. Under basic auth one account could grow these until a list request or a settings read
+    held the shared api or worker. The changes (`server/src/shared/filename.ts`, `server/src/shared/inputLimits.ts`,
+    `server/src/settings/validate.ts`, migration `0005_bounded_user_inputs.sql`):
+    - `POST /papers` stores the file name with every control character (C0, DEL, C1) and line or paragraph separator
+      as a space, and a name over 255 code points keeps its first code points and its `.pdf` extension (as sent) so it
+      is exactly 255; the log line and the 201 body carry the same name. Form fields other than the file content (field
+      names, text values, file names) over the 16 KiB multipart allowance answer 413. `papers.filename` has a check
+      for 255 code points. The migration cuts stored names the same way, and cuts copies of an oversized name: the
+      `filename` in a deleted paper's audit row (to 255), and, over 300 code points (`MAX_TITLE_CHARS`), alert
+      `*title` metadata and a post source's `paper_title` in `feeds.posts` and `user_posts.sources`; an alert body
+      over 2000 code points is cut to that with an ellipsis. Names and titles within the caps are unchanged.
+    - `PUT /annotations/...` answers 422 (`Annotation is too long (at most 10000 characters)`) for a trimmed body
+      over 10,000 code points, and `annotations.body` checks the same for new rows. `GET /annotations` returns the
+      newest rows (at most 1000, as before) with each body cut to 10,000 code points, and only as many as fit 2 MiB of
+      text; `GET /annotations/:feed/:post` cuts the body the same way. Rows stored before keep their text.
+    - `POST /bookmarks` answers 413 (`Bookmarked post is too large`) for a snapshot over 128 KiB, measured as the
+      stored `jsonb` text (`bookmarks.post_snapshot` checks it for new rows). `GET /bookmarks` leaves out rows stored
+      over that size and returns the newest rows (at most 500, as before) that fit 8 MiB of snapshot text.
+    - `POST /likes` answers 422 for a `persona_key`, `post_type` or `category` over 64 code points. The preference job
+      weighs the 1000 most recent likes (oldest first, so weight keys keep first-seen order as before), cuts each label
+      to 64 code points, looks up annotations of those likes only, and takes liked titles from those likes' posts,
+      each cut to the cite or title cap; `total_likes` still counts every like. Python read every like, unordered.
+    - Every `PUT /settings` value follows its key's rule (`SETTING_SPECS`): provider names, theme, font size, post
+      spacing and extraction mode are enums of the values the app uses; model names (200), API keys (512), display
+      name and handle (100) and avatar URL (2048) are one-line strings of at most that many code points; the two
+      toggles are booleans; `personas_enabled` is at most 64 persona keys (`[A-Za-z0-9_-]`, 64 characters) mapped to
+      booleans, also after merging with the stored object; `post_type_weights` maps the five post types to numbers
+      from 0 to 1. The numeric keys keep their coercion and ranges. Anything else answers 422 naming the rule and
+      nothing is written. A warning about unknown keys lists at most 20, each cut to 64 characters, with a count.
+    - The settings reader loads only the setting keys and `preferences`, each only when its `jsonb` text is within
+      8 KiB (`preferences` 256 KiB), and drops a value that breaks its rule (the default then applies; a stored number
+      need only be finite) and any other key. Python passed unknown stored keys through to the merged settings and
+      `GET /settings`. A `PUT` writes back the row as read plus the new values, so it also sheds what an older row held
+      beyond the rules.
+    - The frontend's note editor is limited to 10,000 characters, stays open with the server's reason when a save is
+      refused, and closes once the save succeeds; the display name and handle fields are limited to 100.
+
+39. **An upload's automatic feed generation is charged to the owner's daily generation budget** (security review).
+    With `auto_generate_on_upload` on, Python's `process_paper` sent `generate_feed` for the paper's workspace once the
+    paper was complete, outside the per-user limit that `POST /feed/generate`, post regeneration, reading lists and
+    chapters share (`RATE_LIMIT_GENERATIONS_PER_DAY`); only the larger upload limit bounded it. Under basic auth the
+    worker now spends one unit of the owner's `feed_generation` budget (`spendUserBudget` in
+    `server/src/http/rateLimit.ts`, the bucket the routes charge) before it sends the job. When the budget is used up
+    the paper still completes and its contradiction check is still sent, no `generate_feed` is sent, and the worker
+    logs `auto_generate_skipped_rate_limited` with the limit. Under `AUTH_PROVIDER=none` nothing is counted and the
+    job is sent as before. The job's post count is unchanged: it carries no `num_posts`, and the feed task uses the
+    owner's `posts_per_generation` capped at `MAX_POSTS_PER_GENERATION`, the same bound the route applies.
+
 ## 3. Rulings made during execution
 
 - **Task 1.** The deploy-test helpers strip `COMPOSE_*` variables from the inherited env and resolve paths against the
@@ -481,7 +668,7 @@ TS-only, self-host stack; pre-existing host-specific values in older docs were r
 | 05 | ElevenLabs voices risk and the unrun smoke | Run by the controller with the owner's new key; results below |
 | spec | PG19 re-check | pgvector has no pg19 image: stays on `pgvector/pgvector:pg18`; a later major is a dump/restore |
 | spec | Frontend dead Supabase/Turnstile/Railway code | Skipped: recorded for the frontend redo |
-| all | Deferred minors in carryovers 01-05 | Kept as listed there; none blocks. Named: the broken eslint config, `startApi`'s `undefined` spread, the SaaS `CORS_ORIGINS` code default (`.env.example` sets it; the e2e compose sets it inline), the frontend's Node 20 build image |
+| all | Deferred minors in carryovers 01-05 | Kept as listed there; none blocks. Named: the broken eslint config, `startApi`'s `undefined` spread, the SaaS `CORS_ORIGINS` code default (`.env.example` sets it; the e2e compose sets it inline; since removed, §2 item 35), the frontend's Node 20 build image |
 
 ## 5. Acceptance gate results
 

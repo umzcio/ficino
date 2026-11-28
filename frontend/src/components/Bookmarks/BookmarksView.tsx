@@ -10,7 +10,7 @@ interface BookmarksViewProps {
   loading: boolean
   onRemove: (bookmarkId: string) => void
   getAnnotation?: (feedId: string, postIndex: number) => string | null
-  onAnnotationSave?: (feedId: string, postIndex: number, body: string) => void
+  onAnnotationSave?: (feedId: string, postIndex: number, body: string) => void | Promise<unknown>
   onAnnotationDelete?: (feedId: string, postIndex: number) => void
 }
 

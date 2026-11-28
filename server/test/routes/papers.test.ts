@@ -264,6 +264,74 @@ describe('papers: upload size (test_upload_size_precheck)', () => {
   });
 });
 
+describe('papers: upload file name bound (security review)', () => {
+  const q = () => `?workspace_id=${seeded.workspace_a}`;
+
+  /** A raw multipart body, so the file name reaches the parser exactly as written here. */
+  function rawUpload(app: App, filenameHeader: string, extraFields = '') {
+    const body =
+      extraFields +
+      `--xx\r\nContent-Disposition: form-data; name="file"; filename="${filenameHeader}"\r\n` +
+      'Content-Type: application/pdf\r\n\r\n%PDF-1.4 tiny\r\n--xx--\r\n';
+    return app.request(`/papers${q()}`, {
+      method: 'POST',
+      body,
+      headers: csrfHeaders({ 'content-type': 'multipart/form-data; boundary=xx' }),
+    });
+  }
+
+  it('a long name is stored, logged and returned cut to 255 code points with its extension', async () => {
+    const lines: string[] = [];
+    const logger = pino({ level: 'info' }, { write: (s: string) => void lines.push(s) });
+    const app = testApp({ user: user(USER_A_ID), logger });
+    const r = await upload(app, { query: q(), filename: `${'n'.repeat(5000)}.pdf` });
+    expect(r.status).toBe(201);
+    const j = await r.json();
+    const want = `${'n'.repeat(251)}.pdf`;
+    expect(j.filename).toBe(want);
+    const [row] = await sql`SELECT filename FROM papers WHERE id = ${j.id}`;
+    expect(row!.filename).toBe(want);
+    const logged = lines.map((l) => JSON.parse(l)).find((l) => l.msg === 'paper_uploaded');
+    expect(logged.filename).toBe(want);
+    const list = await (await client(app).get('/papers')).json();
+    expect(list.find((p: { id: string }) => p.id === j.id).filename).toBe(want);
+  });
+
+  it('control characters in the name (raw or percent-escaped) are stored as spaces', async () => {
+    const r = await rawUpload(as(USER_A_ID), 'a%0D%0Ab\tc.pdf');
+    expect(r.status).toBe(201);
+    const j = await r.json();
+    const [row] = await sql`SELECT filename FROM papers WHERE id = ${j.id}`;
+    expect(row!.filename).not.toMatch(/[\r\n\t]/);
+    expect(row!.filename).toBe(j.filename);
+    expect(row!.filename.endsWith('c.pdf')).toBe(true);
+  });
+
+  it('an ordinary name is unchanged', async () => {
+    const r = await upload(as(USER_A_ID), { query: q(), filename: 'Smith  2024 – final (v2).PDF' });
+    expect((await r.json()).filename).toBe('Smith  2024 – final (v2).PDF');
+  });
+
+  it('form fields other than the file content over the multipart allowance are 413, nothing stored', async () => {
+    const huge = `${'h'.repeat(20_000)}.pdf`;
+    const r = await upload(as(USER_A_ID), { query: q(), filename: huge });
+    expect(r.status).toBe(413);
+    expect(await r.json()).toEqual({ detail: 'Upload form fields are too large' });
+    const extra = `--xx\r\nContent-Disposition: form-data; name="note"\r\n\r\n${'z'.repeat(20_000)}\r\n`;
+    const r2 = await rawUpload(as(USER_A_ID), 'ok.pdf', extra);
+    expect(r2.status).toBe(413);
+    const [{ n }] = await sql`SELECT count(*)::int AS n FROM papers WHERE user_id = ${USER_A_ID}`;
+    expect(n).toBe(1); // the seeded paper only
+  });
+
+  it('the column refuses a name over 255 code points', async () => {
+    await expect(
+      sql`INSERT INTO papers (user_id, corpus_id, filename, file_path) VALUES (${USER_A_ID}, ${seeded.workspace_a}, ${'f'.repeat(256)}, '')`,
+    ).rejects.toMatchObject({ code: '23514' });
+    await sql`INSERT INTO papers (user_id, corpus_id, filename, file_path) VALUES (${USER_A_ID}, ${seeded.workspace_a}, ${'😀'.repeat(255)}, '')`;
+  });
+});
+
 describe('papers: rate limit', () => {
   it('after 50 uploads the next is 429; an invalid upload still uses a slot', async () => {
     const app = as(USER_A_ID, { authProvider: 'basic' });

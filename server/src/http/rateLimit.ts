@@ -29,6 +29,43 @@ function unmapIpv4(ip: string): string {
   return m ? m[1]! : ip;
 }
 
+/** The eight 16-bit groups of an IPv6 address (a zone id is dropped), or null when it is not one. */
+function ipv6Groups(ip: string): number[] | null {
+  const pct = ip.indexOf('%');
+  let s = pct >= 0 ? ip.slice(0, pct) : ip;
+  if (isIP(s) !== 6) return null;
+  const v4 = /(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(s); // an embedded IPv4 tail is the last two groups
+  if (v4) {
+    const [a, b, c, d] = v4.slice(1).map(Number) as [number, number, number, number];
+    s = `${s.slice(0, v4.index)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const gap = s.indexOf('::');
+  const part = (t: string) => (t ? t.split(':') : []);
+  let groups: string[];
+  if (gap < 0) groups = part(s);
+  else {
+    const head = part(s.slice(0, gap));
+    const tail = part(s.slice(gap + 2));
+    groups = [...head, ...Array<string>(8 - head.length - tail.length).fill('0'), ...tail];
+  }
+  return groups.map((g) => parseInt(g, 16));
+}
+
+/**
+ * Who a per-client limit counts: an IPv4 address as it is, an IPv6 address as its /64 (`2001:db8:1:2::/64`), since
+ * one subscriber is normally given at least a /64 and can send from any address in it. An IPv4-mapped IPv6 address
+ * (dotted or hex) is its IPv4 address. Anything else (`unknown`) is returned unchanged.
+ */
+export function rateLimitSubject(ip: string): string {
+  if (isIP(ip) === 4) return ip;
+  const g = ipv6Groups(ip);
+  if (!g) return ip;
+  if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) {
+    return [g[6]! >> 8, g[6]! & 0xff, g[7]! >> 8, g[7]! & 0xff].join('.');
+  }
+  return `${g.slice(0, 4).map((x) => x.toString(16)).join(':')}::/64`;
+}
+
 const trustLists = new WeakMap<string[], BlockList>();
 
 /** The BlockList for one config's `trustedProxies` (`address/prefix` entries, validated by loadConfig). */
@@ -66,17 +103,30 @@ export function clientIp(c: Context<AppEnv>): string | null {
   return isIP(real) ? real : peer;
 }
 
+/**
+ * Spends one unit of a user's daily budget (`ratelimit:<prefix>:<user id>`, the bucket every route charges) and says
+ * whether the user was still within it. Always true, and nothing is counted, under AUTH_PROVIDER=none. For work a
+ * user starts outside a request, such as the worker's generation after an upload.
+ */
+export async function spendUserBudget(
+  sql: Sql,
+  config: Pick<Config, 'authProvider' | 'rateLimits'>,
+  userId: string,
+  prefix: keyof Config['rateLimits'],
+): Promise<boolean> {
+  if (config.authProvider === 'none') return true;
+  const count = await hitRateLimit(sql, `ratelimit:${prefix}:${userId}`, USER_WINDOW_SEC);
+  return count <= config.rateLimits[prefix];
+}
+
 /** Imperative per-user charge. No-op under AUTH_PROVIDER=none. Needs c.var.user. */
 export async function chargeUserRateLimit(c: Context<AppEnv>, prefix: keyof Config['rateLimits']): Promise<void> {
   const { sql, config, logger } = c.var.deps;
-  if (config.authProvider === 'none') return;
-  const max = config.rateLimits[prefix];
   const userId = c.var.user.id;
-  const count = await hitRateLimit(sql, `ratelimit:${prefix}:${userId}`, USER_WINDOW_SEC);
-  if (count > max) {
-    logger.warn({ user_id: userId, action: prefix, limit: max }, 'rate_limit_exceeded');
-    throw new HttpError(429, `Rate limit exceeded: ${max} ${prefix} per ${Math.floor(USER_WINDOW_SEC / 3600)}h. Try again later.`);
-  }
+  if (await spendUserBudget(sql, config, userId, prefix)) return;
+  const max = config.rateLimits[prefix];
+  logger.warn({ user_id: userId, action: prefix, limit: max }, 'rate_limit_exceeded');
+  throw new HttpError(429, `Rate limit exceeded: ${max} ${prefix} per ${Math.floor(USER_WINDOW_SEC / 3600)}h. Try again later.`);
 }
 
 /** Compose after requireUser and BEFORE validators. */
@@ -87,14 +137,18 @@ export function userRateLimit(prefix: keyof Config['rateLimits']): MiddlewareHan
   };
 }
 
-/** Always active. Compose BEFORE validators so an invalid request still uses up a slot. */
+/**
+ * Always active. Compose BEFORE validators so an invalid request still uses up a slot. Counts per client: an IPv4
+ * address, or an IPv6 /64 (see rateLimitSubject).
+ */
 export function ipRateLimit(prefix: 'login' | 'register', max: number, windowSec: number): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     const { sql, logger } = c.var.deps;
     const ip = clientIp(c) ?? 'unknown';
-    const count = await hitRateLimit(sql, `ratelimit:${prefix}:ip:${ip}`, windowSec);
+    const subject = rateLimitSubject(ip);
+    const count = await hitRateLimit(sql, `ratelimit:${prefix}:ip:${subject}`, windowSec);
     if (count > max) {
-      logger.warn({ ip, action: prefix, limit: max }, 'ip_rate_limit_exceeded');
+      logger.warn({ ip, subject, action: prefix, limit: max }, 'ip_rate_limit_exceeded');
       throw new HttpError(429, `Too many ${prefix} attempts. Try again later.`);
     }
     await next();

@@ -197,6 +197,14 @@ describe('classifyContradiction', () => {
     expect(await run('  extends...  ')).toBe('extends');
     expect(await run('supports and contradicts')).toBe('supports');
   });
+  // Security review (quadratic regexes): `/\.+$/` retried from every dot of a long run not at the end.
+  it('drops trailing dots in linear time', async () => {
+    expect(await run('contradicts...')).toBe('contradicts');
+    const t0 = performance.now();
+    expect(await run('.'.repeat(100_000) + 'x')).toBe('extends');
+    expect(await run('supports' + '.'.repeat(100_000))).toBe('supports');
+    expect(performance.now() - t0).toBeLessThan(200);
+  });
   it('sends the Python prompt with fenced passages', async () => {
     const seen: { system: string; user: string }[] = [];
     const { deps, calls } = fakeProviders({

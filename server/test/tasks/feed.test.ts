@@ -690,6 +690,16 @@ describe('generate_feed persona_key and tab_focus', () => {
     expect(result.post_count).toBeLessThanOrEqual(50);
   });
 
+  it('an upload-triggered job ({corpus_id, user_id}) with a stored posts_per_generation over the max plans at most 50 posts', async () => {
+    await setSettings(s.user_a, simple(1_000_000_000));
+    const f = fakeProviders();
+    const { result, lines } = await run({ corpus_id: s.workspace_a, user_id: s.user_a }, { providers: f.deps });
+    expect(logged(lines, 'settings_loaded')[0]).toMatchObject({ num_posts: 50 });
+    expect(logged(lines, 'feed_step').find((l) => l.step === 'generating')).toMatchObject({ planned_posts: 50 });
+    expect(f.calls.filter(isPersonaCall).length).toBeLessThanOrEqual(50);
+    expect(result.post_count).toBeLessThanOrEqual(50);
+  });
+
   it('an enqueued persona job with a negative or non-finite num_posts uses the default 12', async () => {
     for (const n of [-5, Infinity]) {
       const { lines } = await run({ user_id: s.user_a, persona_key: 'methodologist', num_posts: n });

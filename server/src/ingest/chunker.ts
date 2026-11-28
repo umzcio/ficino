@@ -1,6 +1,7 @@
 /** Section-aware markdown chunking. Port of worker/lib/chunker.py (goldens: test/fixtures/goldens/chunker.json). */
 import cl100k_base from 'js-tiktoken/ranks/cl100k_base';
-import { PY_WS, pyStrip } from '../shared/pystr.js';
+import { PY_WS, pySlice, pyStrip } from '../shared/pystr.js';
+import { capSection } from '../shared/section.js';
 import { PdfLimitError } from './limitError.js';
 
 export type Chunk = { section: string; content: string; chunk_index: number; token_count: number };
@@ -22,6 +23,28 @@ const SECTION_PATTERNS: RegExp[] = [
 
 const PARA_SPLIT = new RegExp(`\\n${WS}*\\n`, 'u');
 const SENT_SPLIT = new RegExp(`(?<=[.!?])${WS}+`, 'u');
+
+/**
+ * Longest chunk, in code points. Python split a paragraph over the token budget only at sentence punctuation, so a
+ * page with none (lines of `>`, `#`, `-` ...) became one chunk of up to `MAX_PAGE_CHARS`; every prompt that fences
+ * chunks then ran its sanitizer over all of it (security review). A longer chunk is cut into pieces of this many code
+ * points (deliberate change 33). Real chunks are far shorter: a 4000-token chunk (the largest `chunk_max_tokens`) of
+ * prose is under 20,000, and the goldens' longest is under 2,300.
+ */
+export const MAX_CHUNK_CHARS = 32_000;
+
+/** `content` cut into consecutive pieces of at most `MAX_CHUNK_CHARS` code points; blank pieces are left out. */
+function capChunk(content: string): string[] {
+  if (content.length <= MAX_CHUNK_CHARS) return [content]; // UTF-16 length >= code point count
+  const pieces: string[] = [];
+  let rest = content;
+  while (rest) {
+    const piece = pySlice(rest, 0, MAX_CHUNK_CHARS);
+    if (pyStrip(piece)) pieces.push(piece);
+    rest = rest.slice(piece.length);
+  }
+  return pieces;
+}
 
 type Bpe = { ranks: Map<string, number>; pat: RegExp };
 let bpe: Bpe | null = null;
@@ -149,7 +172,11 @@ export function countTokens(text: string): number {
   return n;
 }
 
-/** Python's detect_sections as a generator: the same sections in the same order, found as the caller asks. */
+/**
+ * Python's detect_sections as a generator: the same sections in the same order, found as the caller asks. A heading's
+ * name is cut to `MAX_SECTION_CHARS` code points (after lower-casing): every chunk of the section carries it, so an
+ * uncapped heading near `MAX_PAGE_CHARS` was copied onto thousands of chunks (deliberate change 32).
+ */
 function* detectSections(markdown: string): Generator<[string, string]> {
   let currentSection = 'untitled';
   let currentLines: string[] = [];
@@ -166,7 +193,7 @@ function* detectSections(markdown: string): Generator<[string, string]> {
         const content = pyStrip(currentLines.join('\n'));
         if (content) yield [currentSection, content];
       }
-      currentSection = pyStrip(m[1]!).toLowerCase();
+      currentSection = capSection(pyStrip(m[1]!).toLowerCase());
       currentLines = [];
     } else {
       currentLines.push(line);
@@ -190,12 +217,14 @@ function splitByTokens(
   let currentTokens = 0;
   let chunkIndex = startIndex;
 
-  const emit = (content: string): void => {
-    if (chunkIndex >= maxChunks) {
-      throw new PdfLimitError(`Paper text splits into more than ${maxChunks} chunks (the per-paper limit)`);
+  const emit = (whole: string): void => {
+    for (const content of capChunk(whole)) {
+      if (chunkIndex >= maxChunks) {
+        throw new PdfLimitError(`Paper text splits into more than ${maxChunks} chunks (the per-paper limit)`);
+      }
+      chunks.push({ section, content, chunk_index: chunkIndex, token_count: countTokens(content) });
+      chunkIndex += 1;
     }
-    chunks.push({ section, content, chunk_index: chunkIndex, token_count: countTokens(content) });
-    chunkIndex += 1;
   };
 
   for (const raw of text.split(PARA_SPLIT)) {
