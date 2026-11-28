@@ -103,17 +103,30 @@ export function clientIp(c: Context<AppEnv>): string | null {
   return isIP(real) ? real : peer;
 }
 
+/**
+ * Spends one unit of a user's daily budget (`ratelimit:<prefix>:<user id>`, the bucket every route charges) and says
+ * whether the user was still within it. Always true, and nothing is counted, under AUTH_PROVIDER=none. For work a
+ * user starts outside a request, such as the worker's generation after an upload.
+ */
+export async function spendUserBudget(
+  sql: Sql,
+  config: Pick<Config, 'authProvider' | 'rateLimits'>,
+  userId: string,
+  prefix: keyof Config['rateLimits'],
+): Promise<boolean> {
+  if (config.authProvider === 'none') return true;
+  const count = await hitRateLimit(sql, `ratelimit:${prefix}:${userId}`, USER_WINDOW_SEC);
+  return count <= config.rateLimits[prefix];
+}
+
 /** Imperative per-user charge. No-op under AUTH_PROVIDER=none. Needs c.var.user. */
 export async function chargeUserRateLimit(c: Context<AppEnv>, prefix: keyof Config['rateLimits']): Promise<void> {
   const { sql, config, logger } = c.var.deps;
-  if (config.authProvider === 'none') return;
-  const max = config.rateLimits[prefix];
   const userId = c.var.user.id;
-  const count = await hitRateLimit(sql, `ratelimit:${prefix}:${userId}`, USER_WINDOW_SEC);
-  if (count > max) {
-    logger.warn({ user_id: userId, action: prefix, limit: max }, 'rate_limit_exceeded');
-    throw new HttpError(429, `Rate limit exceeded: ${max} ${prefix} per ${Math.floor(USER_WINDOW_SEC / 3600)}h. Try again later.`);
-  }
+  if (await spendUserBudget(sql, config, userId, prefix)) return;
+  const max = config.rateLimits[prefix];
+  logger.warn({ user_id: userId, action: prefix, limit: max }, 'rate_limit_exceeded');
+  throw new HttpError(429, `Rate limit exceeded: ${max} ${prefix} per ${Math.floor(USER_WINDOW_SEC / 3600)}h. Try again later.`);
 }
 
 /** Compose after requireUser and BEFORE validators. */

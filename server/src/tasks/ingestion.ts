@@ -9,6 +9,7 @@ import { PdfLimitError } from '../ingest/pdf.js';
 import { openIsolatedPdf } from '../ingest/pdfIsolated.js';
 import type { PdfSession } from '../ingest/pdfSession.js';
 import { checkExtractionQuality } from '../ingest/qualityCheck.js';
+import { spendUserBudget } from '../http/rateLimit.js';
 import { embedAndStoreChunks, storeFigure } from '../ingest/store.js';
 import type { JobContext } from '../jobs/context.js';
 import { loadJobSettings } from '../providers/config.js';
@@ -282,8 +283,17 @@ export async function processPaper(
         const [r] = await sql`SELECT corpus_id FROM papers WHERE id = ${paperId}`;
         if (r?.corpus_id) {
           const corpusId = String(r.corpus_id);
-          await deps.queue.send('generate_feed', { corpus_id: corpusId, user_id: owner });
-          log.info({ corpus_id: corpusId, user_id: owner }, 'auto_generate_dispatched');
+          // Deliberate change 39: the generation is charged to the owner's feed_generation budget, the bucket
+          // POST /feed/generate uses, and skipped when that budget is used up (the paper stays complete).
+          if (await spendUserBudget(sql, config, owner, 'feed_generation')) {
+            await deps.queue.send('generate_feed', { corpus_id: corpusId, user_id: owner });
+            log.info({ corpus_id: corpusId, user_id: owner }, 'auto_generate_dispatched');
+          } else {
+            log.warn(
+              { corpus_id: corpusId, user_id: owner, limit: config.rateLimits.feed_generation },
+              'auto_generate_skipped_rate_limited',
+            );
+          }
         }
       }
     } catch {

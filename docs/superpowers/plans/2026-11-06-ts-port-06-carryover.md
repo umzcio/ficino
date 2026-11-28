@@ -583,6 +583,17 @@ TS-only, self-host stack; pre-existing host-specific values in older docs were r
     - The frontend's note editor is limited to 10,000 characters, stays open with the server's reason when a save is
       refused, and closes once the save succeeds; the display name and handle fields are limited to 100.
 
+39. **An upload's automatic feed generation is charged to the owner's daily generation budget** (security review).
+    With `auto_generate_on_upload` on, Python's `process_paper` sent `generate_feed` for the paper's workspace once the
+    paper was complete, outside the per-user limit that `POST /feed/generate`, post regeneration, reading lists and
+    chapters share (`RATE_LIMIT_GENERATIONS_PER_DAY`); only the larger upload limit bounded it. Under basic auth the
+    worker now spends one unit of the owner's `feed_generation` budget (`spendUserBudget` in
+    `server/src/http/rateLimit.ts`, the bucket the routes charge) before it sends the job. When the budget is used up
+    the paper still completes and its contradiction check is still sent, no `generate_feed` is sent, and the worker
+    logs `auto_generate_skipped_rate_limited` with the limit. Under `AUTH_PROVIDER=none` nothing is counted and the
+    job is sent as before. The job's post count is unchanged: it carries no `num_posts`, and the feed task uses the
+    owner's `posts_per_generation` capped at `MAX_POSTS_PER_GENERATION`, the same bound the route applies.
+
 ## 3. Rulings made during execution
 
 - **Task 1.** The deploy-test helpers strip `COMPOSE_*` variables from the inherited env and resolve paths against the
