@@ -14,6 +14,7 @@ import { EMBED_STORE_BATCH, storeChunks } from '../../src/ingest/store.js';
 import { makeJobContext } from '../../src/jobs/context.js';
 import { createBoss, JobQueue } from '../../src/jobs/queue.js';
 import { logger } from '../../src/logger.js';
+import { MAX_SECTION_CHARS } from '../../src/shared/section.js';
 import { LocalStorage } from '../../src/storage/local.js';
 import { FIGURE_FINALIZE_MARGIN_MS, processPaper } from '../../src/tasks/ingestion.js';
 import type { WorkerDeps } from '../../src/worker/handlers.js';
@@ -22,7 +23,7 @@ import { startWorker, type RunningWorker } from '../../src/worker/main.js';
 import { createScratchDb, resetDb, seedUsers, testSql, type Seeded } from '../helpers/db.js';
 import { fakeProviders, fakeVector, type FakeProviderOpts } from '../helpers/fakeProviders.js';
 import { testQueue } from '../helpers/queue.js';
-import { formBomb, glyphPages, headingPairs } from '../helpers/pdfBombs.js';
+import { formBomb, glyphPages, headingPairs, longHeadingPaper } from '../helpers/pdfBombs.js';
 
 const sql = testSql();
 const SAMPLE = new Uint8Array(readFileSync(new URL('../fixtures/sample.pdf', import.meta.url)));
@@ -468,6 +469,42 @@ describe('processPaper', () => {
     const r = await processPaper({ paper_id: id }, ctxFor().ctx, { ...depsWith(fakes().deps), config: chunkCeiling(40) });
     expect(r).toMatchObject({ status: 'complete', chunk_count: 40 });
     expect((await paper(id)).chunk_count).toBe(40);
+  });
+
+  // Security review: a heading line of any length was the section name of every chunk after it, so one small PDF
+  // with a ~150k-character heading and hundreds of chunks stored gigabytes. The name is capped at MAX_SECTION_CHARS.
+  const sectionSizes = async (paperId: string) => {
+    const [r] = await sql`
+      SELECT count(*)::int AS n, max(char_length(section))::int AS longest, sum(octet_length(section))::bigint AS bytes
+      FROM chunks WHERE paper_id = ${paperId}`;
+    return { n: r!.n as number, longest: r!.longest as number, bytes: Number(r!.bytes) };
+  };
+
+  it('a PDF heading near MAX_PAGE_CHARS followed by hundreds of chunks stores capped section names', async () => {
+    await setSettings(s.user_a, { extraction_mode: 'pymupdf', chunk_max_tokens: 100 });
+    const id = await newPaper(s.user_a, longHeadingPaper(150_000, 30));
+    const r = await processPaper({ paper_id: id }, ctxFor().ctx, depsWith(fakes().deps));
+    expect(r).toMatchObject({ status: 'complete' });
+    const got = await sectionSizes(id);
+    expect(got.n).toBeGreaterThan(200);
+    expect(got.longest).toBe(MAX_SECTION_CHARS);
+    expect(got.bytes).toBeLessThanOrEqual(got.n * MAX_SECTION_CHARS);
+    const [first] = await sql`SELECT section FROM chunks WHERE paper_id = ${id} ORDER BY chunk_index LIMIT 1`;
+    expect(first!.section).toBe('a'.repeat(MAX_SECTION_CHARS));
+  });
+
+  it('a vision page with a huge heading stores capped section names too', async () => {
+    await setSettings(s.user_a, { extraction_mode: 'vision', chunk_max_tokens: 100 });
+    const id = await newPaper(s.user_a, SAMPLE);
+    const body = Array.from({ length: 1500 }, (_, i) => `Point ${i} is stated plainly.`).join(' ');
+    const page = `# ${'V'.repeat(150_000)}\n\n${body}`;
+    const f = fakes({ chat: (_b, i) => (i.purpose === 'vision' ? page : i.purpose === 'metadata' ? '{}' : 'x') });
+    const r = await processPaper({ paper_id: id }, ctxFor().ctx, depsWith(f.deps));
+    expect(r).toMatchObject({ status: 'complete' });
+    const got = await sectionSizes(id);
+    expect(got.n).toBeGreaterThan(100);
+    expect(got.longest).toBe(MAX_SECTION_CHARS);
+    expect(got.bytes).toBeLessThanOrEqual(got.n * MAX_SECTION_CHARS);
   });
 
   it('vision text over MAX_PAPER_CHUNKS fails the same way, before any embedding call', async () => {

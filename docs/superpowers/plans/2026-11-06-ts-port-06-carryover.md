@@ -407,6 +407,31 @@ TS-only, self-host stack; pre-existing host-specific values in older docs were r
       `DETECT_CONCURRENCY` stays 4: with the cap a reply takes at most about 45-90 s, so the fourth request queued in
       a single-slot server still finishes inside its 300 s timeout.
 
+32. **Section names are capped, and readers of stored chunks bound what they copy and return** (security review).
+    Python's `detect_sections` used a heading line of any length as the section name, and every chunk of the
+    section repeats it. A heading near `MAX_PAGE_CHARS` (a `#` text line in a tiny font, or a line at 1.5x the body
+    size) followed by text that splits into thousands of chunks gave thousands of copies of it: in the chunk array
+    the PDF thread posts to the main thread, in each `INSERT` batch and in `chunks.section`, and again in every post
+    source and API response that copies it. The changes (`MAX_SECTION_CHARS` = 200 code points and
+    `boundPostSources` in `server/src/shared/section.ts`):
+    - `chunkMarkdown` (`server/src/ingest/chunker.ts`) cuts a heading's section name to `MAX_SECTION_CHARS` code
+      points after lower-casing (never splitting a surrogate pair), for PDF and vision text alike. The chunk array,
+      the thread-to-main message and the stored rows are then bounded by the text itself plus `MAX_PAPER_CHUNKS`
+      times the cap. Names that match a known section (`results`, `references`, ...) are unchanged, and so is every
+      name of 200 code points or fewer; the chunker goldens (longest name under 40) are unchanged.
+    - `buildPostSources` (`server/src/feed/personas.ts`) cuts a string `section` to the same cap before it is
+      persisted on a generated post or an Archivist reply (`null` and the `unknown` default are unchanged).
+    - Responses bound values independently of what is stored, since rows written before the cap keep their full
+      name: `GET /search` returns `left(section, 200)`; `GET /feed`, `GET /feed/:id`, the persona activity route's
+      parent posts (all through `presentStoredPosts`) and `GET /user-posts`, `GET /user-posts/:id` return each
+      object source with a string `section` cut to 200 and a string `content` cut to 300 code points (the length
+      `buildPostSources` has always written). Other keys, non-object elements and a non-list `sources` pass through,
+      and the stored rows are not changed.
+    - `check_contradictions` (`server/src/tasks/alerts.ts`) reads only what it uses: the `content` of the new
+      paper's first 8 kept chunks (no `section`), and for the other papers the `content` of each one's first 8 kept
+      chunks, in one `LATERAL ... LIMIT 8` query. Python read every chunk of up to 8 other papers, sections
+      included, and then kept 8 of each; the pairs sampled are the same.
+
 ## 3. Rulings made during execution
 
 - **Task 1.** The deploy-test helpers strip `COMPOSE_*` variables from the inherited env and resolve paths against the

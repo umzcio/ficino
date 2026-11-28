@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { MAX_SECTION_CHARS } from '../../src/shared/section.js';
 import {
   PREFERENCE_BLEND,
   POST_TYPE_WEIGHTS,
@@ -77,6 +78,14 @@ describe('ported helper tests', () => {
     expect(Object.keys(s!)).toEqual(['chunk_id', 'paper_id', 'paper_title', 'section', 'content', 'score']);
     expect((s!.content as string).length).toBe(300);
     expect(s!.score).toBe(0.123);
+  });
+  // Security review: a chunk's section is persisted on every post that cites it; a stored oversized one is cut.
+  it('caps each source section at MAX_SECTION_CHARS code points, keeping null and the unknown default', () => {
+    const [s] = buildPostSources([chunk(1, { section: '😀'.repeat(150_000) })]);
+    expect(s!.section).toBe('😀'.repeat(MAX_SECTION_CHARS));
+    expect(buildPostSources([chunk(1, { section: 'methods' })])[0]!.section).toBe('methods');
+    expect(buildPostSources([chunk(1, { section: null })])[0]!.section).toBeNull();
+    expect(buildPostSources([chunk(1, { section: undefined })])[0]!.section).toBe('unknown');
   });
   it('test_build_post_sources_respects_top_n', () => {
     const cs = Array.from({ length: 7 }, (_, i) => chunk(i));

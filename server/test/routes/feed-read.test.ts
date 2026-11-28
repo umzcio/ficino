@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../../src/config.js';
 import { LocalStorage } from '../../src/storage/local.js';
 import { client, testApp, testStorageDirs } from '../helpers/client.js';
+import { MAX_SECTION_CHARS, POST_SOURCE_CONTENT_CHARS } from '../../src/shared/section.js';
 import { resolveSigningKey } from '../../src/shared/signedUrl.js';
 import { resetDb, seedUsers, testSql, USER_A_ID, USER_B_ID, type Seeded } from '../helpers/db.js';
 import { testBoss } from '../helpers/queue.js';
@@ -246,6 +247,35 @@ describe('GET /feed (list)', () => {
     const list = await (await as().get('/feed')).json();
     expect(list).toHaveLength(20);
     expect(list.map((f: { post_count: number }) => f.post_count)).toEqual(Array.from({ length: 20 }, (_, i) => 21 - i));
+  });
+});
+
+// Security review: posts stored before section names were capped can carry a source section of any length.
+describe('stored post sources are returned bounded', () => {
+  const huge = { chunk_id: 'c1', paper_id: 'p1', paper_title: 'T', section: 'ß'.repeat(150_000), content: 'w'.repeat(5000), score: 0.5 };
+  const plain = { chunk_id: 'c2', paper_id: 'p1', paper_title: 'T', section: 'methods', content: 'short', score: 0.25 };
+  const posts = () => [
+    { post_type: 'post', content: 'a', sources: [huge, plain, null, 'x', { section: null }] },
+    { post_type: 'post', content: 'b', sources: 'not a list' },
+    { post_type: 'post', content: 'c' },
+  ];
+  const expected = [
+    { post_type: 'post', content: 'a', sources: [
+      { ...huge, section: 'ß'.repeat(MAX_SECTION_CHARS), content: 'w'.repeat(POST_SOURCE_CONTENT_CHARS) },
+      plain, null, 'x', { section: null },
+    ] },
+    { post_type: 'post', content: 'b', sources: 'not a list' },
+    { post_type: 'post', content: 'c' },
+  ];
+
+  it('GET /feed/:id and GET /feed cut each source section and content; other values pass through', async () => {
+    await setPosts(seeded.feed_a, posts());
+    const one = await (await as().get(`/feed/${seeded.feed_a}`)).json();
+    expect(one.posts).toEqual(expected);
+    const list = await (await as().get('/feed')).json();
+    expect(list.find((f: { id: string }) => f.id === seeded.feed_a).posts).toEqual(expected);
+    const [row] = await sql`SELECT posts FROM feeds WHERE id = ${seeded.feed_a}`;
+    expect(row!.posts).toEqual(posts()); // the stored row is not changed
   });
 });
 

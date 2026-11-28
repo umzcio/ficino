@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { client, testApp } from '../helpers/client.js';
+import { MAX_SECTION_CHARS } from '../../src/shared/section.js';
 import { resetDb, seedUsers, testSql, USER_A_ID, USER_B_ID, type Seeded } from '../helpers/db.js';
 
 const sql = testSql();
@@ -103,6 +104,20 @@ describe('GET /search', () => {
     }
     const b = await (await as().get('/search?q=zebra')).json();
     expect(Object.keys(b.papers[0])).toEqual(['id', 'title', 'authors', 'year', 'chunk_count']);
+  });
+
+  // Security review: rows stored before section names were capped can hold a huge one; the response cuts it.
+  it('chunk section is cut to MAX_SECTION_CHARS code points; a short one is unchanged', async () => {
+    await sql`
+      INSERT INTO chunks (paper_id, user_id, section, content, chunk_index, token_count)
+      VALUES (${seeded.paper_a}, ${USER_A_ID}, ${'é'.repeat(150_000)}, 'giraffe one', 0, 10),
+             (${seeded.paper_a}, ${USER_A_ID}, ${'😀'.repeat(MAX_SECTION_CHARS + 1)}, 'giraffe two', 1, 10),
+             (${seeded.paper_a}, ${USER_A_ID}, 'methods', 'giraffe three', 2, 10)`;
+    const g = await (await as().get('/search?q=giraffe')).json();
+    const byContent = new Map(g.chunks.map((c: any) => [c.content, c.section]));
+    expect(byContent.get('giraffe one')).toBe('é'.repeat(MAX_SECTION_CHARS));
+    expect(byContent.get('giraffe two')).toBe('😀'.repeat(MAX_SECTION_CHARS));
+    expect(byContent.get('giraffe three')).toBe('methods');
   });
 
   it('paper title falls back to filename, authors to []', async () => {

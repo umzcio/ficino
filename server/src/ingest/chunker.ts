@@ -1,6 +1,7 @@
 /** Section-aware markdown chunking. Port of worker/lib/chunker.py (goldens: test/fixtures/goldens/chunker.json). */
 import cl100k_base from 'js-tiktoken/ranks/cl100k_base';
 import { PY_WS, pyStrip } from '../shared/pystr.js';
+import { capSection } from '../shared/section.js';
 import { PdfLimitError } from './limitError.js';
 
 export type Chunk = { section: string; content: string; chunk_index: number; token_count: number };
@@ -149,7 +150,11 @@ export function countTokens(text: string): number {
   return n;
 }
 
-/** Python's detect_sections as a generator: the same sections in the same order, found as the caller asks. */
+/**
+ * Python's detect_sections as a generator: the same sections in the same order, found as the caller asks. A heading's
+ * name is cut to `MAX_SECTION_CHARS` code points (after lower-casing): every chunk of the section carries it, so an
+ * uncapped heading near `MAX_PAGE_CHARS` was copied onto thousands of chunks (deliberate change 32).
+ */
 function* detectSections(markdown: string): Generator<[string, string]> {
   let currentSection = 'untitled';
   let currentLines: string[] = [];
@@ -166,7 +171,7 @@ function* detectSections(markdown: string): Generator<[string, string]> {
         const content = pyStrip(currentLines.join('\n'));
         if (content) yield [currentSection, content];
       }
-      currentSection = pyStrip(m[1]!).toLowerCase();
+      currentSection = capSection(pyStrip(m[1]!).toLowerCase());
       currentLines = [];
     } else {
       currentLines.push(line);

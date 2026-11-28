@@ -2,6 +2,7 @@ import type { Context } from 'hono';
 import type { Logger } from 'pino';
 import type { AppDeps, AppEnv } from '../app.js';
 import type { LocalStorage } from '../storage/local.js';
+import { boundPostSources } from '../shared/section.js';
 import { isUuid } from '../shared/uuid.js';
 
 type Post = Record<string, unknown>;
@@ -68,8 +69,9 @@ async function ownedFigurePapers(
  * naming one of the caller's figures, and `audio_url` a fresh signature when the feed's audio is ready and the post's
  * `audio_key` is the one the audio task writes for that post. A `figure` post whose `figure_id` is not the caller's
  * is returned as a `post`; one whose figure is the caller's but could not be signed (or whose lookup failed) keeps
- * its type with no URL, which the client shows as "Figure not available". Non-object elements pass through. The
- * stored rows are not changed.
+ * its type with no URL, which the client shows as "Figure not available". A post's `sources` go through
+ * `boundPostSources` (deliberate change 32: a source stored before section names were capped can hold any length).
+ * Non-object elements pass through. The stored rows are not changed.
  */
 export async function presentStoredPosts(refs: StoredPostRef[], userId: string, deps: PostMediaDeps): Promise<unknown[]> {
   const { sql, storage, logger, publicApiBase } = deps;
@@ -85,6 +87,7 @@ export async function presentStoredPosts(refs: StoredPostRef[], userId: string, 
     const post: Post = { ...ref.post };
     delete post.figure_url;
     delete post.audio_url;
+    if ('sources' in post) post.sources = boundPostSources(post.sources);
 
     const audioUrl = audioUrlFor(ref, post, storage, publicApiBase);
     if (audioUrl !== undefined) post.audio_url = audioUrl;

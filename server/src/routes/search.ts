@@ -6,6 +6,7 @@ import { requireUser } from '../auth/currentUser.js';
 import { toPydanticIso } from '../db/time.js';
 import { query } from '../http/validate.js';
 import { LIMITS } from '../shared/constants.js';
+import { MAX_SECTION_CHARS } from '../shared/section.js';
 import { pyRound, pySlice, pyStr, pyStrip } from '../shared/pystr.js';
 import { escapeLike } from '../shared/textutil.js';
 
@@ -44,8 +45,9 @@ export function searchRoutes(): Hono<AppEnv> {
       chunk_count: x.chunk_count,
     }));
 
+    // The section is cut in SQL (a row stored before the chunker capped it can hold any length; deliberate change 32).
     const chunkRows = await sql`
-      SELECT c.id, c.paper_id, c.section, c.content, c.chunk_index,
+      SELECT c.id, c.paper_id, left(c.section, ${MAX_SECTION_CHARS}::int) AS section, c.content, c.chunk_index,
              p.title AS paper_title, p.filename AS paper_filename,
              ts_rank(c.search_vector, plainto_tsquery('english', ${q})) AS rank
       FROM chunks c

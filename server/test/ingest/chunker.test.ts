@@ -1,9 +1,11 @@
 import { readFileSync } from 'node:fs';
+import { serialize } from 'node:v8';
 import { describe, expect, it } from 'vitest';
 import { Tiktoken } from 'js-tiktoken/lite';
 import cl100k_base from 'js-tiktoken/ranks/cl100k_base';
 import { chunkMarkdown, countTokens } from '../../src/ingest/chunker.js';
 import { PdfLimitError } from '../../src/ingest/pdf.js';
+import { MAX_SECTION_CHARS } from '../../src/shared/section.js';
 
 // Goldens come from worker/lib/chunker.py; see test/fixtures/goldens/README.md (tag `python-final`).
 const fx = (name: string): string => readFileSync(new URL(`../fixtures/goldens/${name}`, import.meta.url), 'utf8');
@@ -76,6 +78,54 @@ describe('chunkMarkdown maxChunks (the per-paper chunk ceiling)', () => {
     expect(chunkMarkdown(md, 800)).toHaveLength(300_000);
     const whole = performance.now() - t;
     expect(stopped).toBeLessThan(whole / 4);
+  });
+});
+
+/** Code points, as Python's len(). */
+const cpLen = (s: string): number => Array.from(s).length;
+
+/** `n` sentences of ordinary text in paragraphs of 30: thousands of chunks at a small `maxTokens`. */
+const sentences = (n: number): string =>
+  Array.from({ length: n }, (_, i) => `Sentence ${i} has a handful of ordinary words.${i % 30 === 29 ? '\n\n' : ' '}`).join('');
+
+// Security review: a heading line of any length became the section name, and every chunk of the section repeats it,
+// so one paper with a ~200k-character heading and thousands of chunks held and stored gigabytes. The name is capped.
+describe('chunkMarkdown section names are capped at MAX_SECTION_CHARS', () => {
+  it('is a small fixed number of code points, above every golden section name', () => {
+    expect(MAX_SECTION_CHARS).toBe(200);
+    const longest = Math.max(...golden.flatMap((g) => (g.chunks as Array<{ section: string }>).map((c) => cpLen(c.section))));
+    expect(longest).toBeLessThan(MAX_SECTION_CHARS);
+  });
+
+  it('caps a huge heading followed by thousands of chunks, so the chunk array stays bounded', () => {
+    const heading = 'Q'.repeat(199_990);
+    const md = `# ${heading}\n\n${sentences(30_000)}`;
+    const chunks = chunkMarkdown(md, 100, 10_000);
+    expect(chunks.length).toBeGreaterThan(3000);
+    for (const c of chunks) expect(c.section).toBe('q'.repeat(MAX_SECTION_CHARS));
+    // What the PDF thread posts to the main thread: the text once, plus a capped name per chunk.
+    const bytes = serialize(chunks).length;
+    expect(bytes).toBeLessThan(md.length - heading.length + chunks.length * (MAX_SECTION_CHARS + 128));
+  });
+
+  it('cuts by code point after lower-casing, never splitting a surrogate pair', () => {
+    const md = `# A${'😀'.repeat(300)}\n\nBody text.`;
+    const [c] = chunkMarkdown(md, 800);
+    expect(c!.section).toBe(`a${'😀'.repeat(MAX_SECTION_CHARS - 1)}`);
+    expect(cpLen(c!.section)).toBe(MAX_SECTION_CHARS);
+    expect(c!.section).not.toMatch(/[\ud800-\udbff]$/);
+  });
+
+  it('keeps a name of exactly MAX_SECTION_CHARS whole and cuts one longer', () => {
+    const exact = 'x'.repeat(MAX_SECTION_CHARS);
+    expect(chunkMarkdown(`## ${exact}\n\nBody.`, 800)[0]!.section).toBe(exact);
+    expect(chunkMarkdown(`## ${exact}yz\n\nBody.`, 800)[0]!.section).toBe(exact);
+  });
+
+  it('still names the known sections, and still skips a long references heading', () => {
+    const md = `# Results of ${'many '.repeat(100)}\n\nKept.\n\n# References ${'z'.repeat(5000)}\n\nDropped.`;
+    const chunks = chunkMarkdown(md, 800);
+    expect(chunks).toEqual([{ section: 'results', content: 'Kept.', chunk_index: 0, token_count: countTokens('Kept.') }]);
   });
 });
 

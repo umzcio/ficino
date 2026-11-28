@@ -91,17 +91,24 @@ export async function checkContradictions(
       return { status: 'skipped', reason: 'no_other_papers' };
     }
 
+    // Only the columns and rows the pairs use: the content of each paper's first 8 kept chunks (Python read every
+    // chunk of the other papers, sections too, and kept 8 of each; deliberate change 32).
     const newChunks = await sql`
-      SELECT content, section FROM chunks
+      SELECT content FROM chunks
       WHERE paper_id = ${paperId} AND section NOT IN ${sql(SKIPPED_SECTIONS)}
       ORDER BY chunk_index LIMIT 8`;
     if (newChunks.length === 0) return { status: 'skipped', reason: 'no_chunks' };
 
     const otherIds = otherPapers.map((o) => String(o.id));
     const otherChunkRows = await sql`
-      SELECT paper_id, content, section FROM chunks
-      WHERE paper_id = ANY(${otherIds}::uuid[]) AND section NOT IN ${sql(SKIPPED_SECTIONS)}
-      ORDER BY paper_id, chunk_index`;
+      SELECT o.id AS paper_id, c.content
+      FROM unnest(${otherIds}::uuid[]) AS o(id)
+      CROSS JOIN LATERAL (
+        SELECT content, chunk_index FROM chunks
+        WHERE paper_id = o.id AND section NOT IN ${sql(SKIPPED_SECTIONS)}
+        ORDER BY chunk_index LIMIT 8
+      ) c
+      ORDER BY o.id, c.chunk_index`;
     const chunksByPaper = new Map<string, string[]>();
     for (const row of otherChunkRows) {
       const k = String(row.paper_id);

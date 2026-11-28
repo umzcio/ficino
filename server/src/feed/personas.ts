@@ -2,6 +2,7 @@
 import type { Sql } from '../db/sql.js';
 import { choices, sample, type Rng } from '../shared/random.js';
 import { pyRound, pySlice, pySplit } from '../shared/pystr.js';
+import { capSection, POST_SOURCE_CONTENT_CHARS } from '../shared/section.js';
 import type { Assignment, Chunk, Personas, Post } from './types.js';
 
 /**
@@ -70,14 +71,18 @@ export function systemPrompts(personas: Personas): Map<string, string> {
   return new Map([...personas].map(([key, p]) => [key, SYSTEM_PREAMBLE + p.system_prompt]));
 }
 
-/** `build_post_sources`: the `sources` list persisted on a generated post. */
+/**
+ * `build_post_sources`: the `sources` list persisted on a generated post. A string section is cut to
+ * `MAX_SECTION_CHARS` code points, as the chunker now cuts it, so a row stored before that cap is not copied onto
+ * the post whole (deliberate change 32).
+ */
 export function buildPostSources(chunks: Chunk[], topN = 5): Post[] {
   return chunks.slice(0, topN).map((c) => ({
     chunk_id: c.id ?? null,
     paper_id: c.paper_id ?? null,
     paper_title: c.paper_title || c.paper_filename || 'Unknown',
-    section: c.section === undefined ? 'unknown' : c.section,
-    content: pySlice(String(c.content ?? ''), 0, 300),
+    section: c.section === undefined ? 'unknown' : typeof c.section === 'string' ? capSection(c.section) : c.section,
+    content: pySlice(String(c.content ?? ''), 0, POST_SOURCE_CONTENT_CHARS),
     score: pyRound(Number(c.score ?? 0), 3),
   }));
 }
