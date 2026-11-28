@@ -141,6 +141,13 @@ export async function generatePersonaPost(
 
 export type ContradictionLabel = 'supports' | 'contradicts' | 'extends';
 
+/** `s` without its trailing dots, by a scan: the regex `\.+$` retried from every dot of a long run (quadratic). */
+function stripTrailingDots(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 0x2e) end--;
+  return s.slice(0, end);
+}
+
 export async function classifyContradiction(
   p: ProviderConfig,
   deps: ProviderDeps,
@@ -169,7 +176,7 @@ Respond with exactly one word: supports, contradicts, or extends
     maxTokens: 1024,
     signal,
   });
-  const result = pyStrip(text).toLowerCase().replace(/\.+$/, '');
+  const result = stripTrailingDots(pyStrip(text).toLowerCase());
   for (const word of ['supports', 'contradicts', 'extends'] as const) {
     if (result.includes(word)) return word;
   }

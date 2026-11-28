@@ -267,7 +267,10 @@ export function knownCitations(chunks: Chunk[]): Set<string> {
   return known;
 }
 
-const WS_COMMA_RE = new RegExp(`[${PY_WS}]+,`, 'g');
+// A whitespace run before a comma. The lookbehind starts a match only at the first character of a run: without it a
+// run with no comma after it was rescanned from each of its characters (quadratic). The matches are the same, since a
+// match from inside a run would have been found from the run's start.
+const WS_COMMA_RE = new RegExp(`(?<![${PY_WS}])[${PY_WS}]+,`, 'g');
 const WS_RUN_RE = new RegExp(`[${PY_WS}]{2,}`, 'g');
 
 /** `_validate_citations`: strip `Author (YYYY)` citations no retrieved chunk grounds, then tidy the whitespace. */

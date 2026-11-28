@@ -76,6 +76,18 @@ describe('citations (goldens)', () => {
     expect(a).toEqual(b);
     expect(a.hallucinated).toEqual(['Doe (2019)']);
   });
+
+  // Security review (quadratic regexes): `[ws]+,` retried from every position of a long whitespace run with no comma
+  // after it (80k spaces took about 4 s). The model's reply is steered by paper text, so it is bounded but not trusted.
+  it('tidies whitespace before commas exactly as before, in linear time', () => {
+    const known = new Set<string>();
+    expect(validateCitations('a  ,b\t,\u00a0, c ,', known).text).toBe('a,b,, c,');
+    expect(validateCitations('Doe (2019) , and   more', known).text).toBe(', and more');
+    const run = ' '.repeat(100_000);
+    const t0 = performance.now();
+    expect(validateCitations(`x${run}y${run},`, known).text).toBe('x y,');
+    expect(performance.now() - t0).toBeLessThan(200);
+  });
 });
 
 describe('pyFormatChunks', () => {

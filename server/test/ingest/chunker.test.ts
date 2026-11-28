@@ -3,7 +3,7 @@ import { serialize } from 'node:v8';
 import { describe, expect, it } from 'vitest';
 import { Tiktoken } from 'js-tiktoken/lite';
 import cl100k_base from 'js-tiktoken/ranks/cl100k_base';
-import { chunkMarkdown, countTokens } from '../../src/ingest/chunker.js';
+import { chunkMarkdown, countTokens, MAX_CHUNK_CHARS } from '../../src/ingest/chunker.js';
 import { PdfLimitError } from '../../src/ingest/pdf.js';
 import { MAX_SECTION_CHARS } from '../../src/shared/section.js';
 
@@ -126,6 +126,59 @@ describe('chunkMarkdown section names are capped at MAX_SECTION_CHARS', () => {
     const md = `# Results of ${'many '.repeat(100)}\n\nKept.\n\n# References ${'z'.repeat(5000)}\n\nDropped.`;
     const chunks = chunkMarkdown(md, 800);
     expect(chunks).toEqual([{ section: 'results', content: 'Kept.', chunk_index: 0, token_count: countTokens('Kept.') }]);
+  });
+});
+
+// Security review: a paragraph over the token budget is split only at sentence punctuation, so a page of text with
+// none (lines of `>`, `#`, `-` ...) became one chunk of up to MAX_PAGE_CHARS, and every prompt that fences a chunk
+// ran its sanitizer over all of it. Chunks are now cut to MAX_CHUNK_CHARS code points.
+describe('chunkMarkdown chunks are capped at MAX_CHUNK_CHARS', () => {
+  const PAGE = 200_000; // the default MAX_PAGE_CHARS
+
+  it('is far above every golden chunk and above a chunk at the largest token budget', () => {
+    const longest = Math.max(...golden.flatMap((g) => (g.chunks as Array<{ content: string }>).map((c) => cpLen(c.content))));
+    expect(longest).toBeLessThan(MAX_CHUNK_CHARS / 10);
+    // chunk_max_tokens allows up to 4000: ordinary prose at that budget still makes whole chunks.
+    const prose = sentences(4000);
+    const chunks = chunkMarkdown(prose, 4000);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const c of chunks) expect(cpLen(c.content)).toBeLessThan(MAX_CHUNK_CHARS);
+    expect(chunks).toEqual(chunkMarkdown(prose, 4000, Infinity));
+  });
+
+  it('cuts a page-sized paragraph with no sentence punctuation into capped chunks, in order and losing nothing', () => {
+    const page = '>\n'.repeat(PAGE / 2 - 1) + '>';
+    const chunks = chunkMarkdown(page, 800);
+    expect(chunks.length).toBe(Math.ceil(PAGE / MAX_CHUNK_CHARS));
+    for (const c of chunks) {
+      expect(cpLen(c.content)).toBeLessThanOrEqual(MAX_CHUNK_CHARS);
+      expect(c.token_count).toBe(countTokens(c.content));
+      expect(c.section).toBe('untitled');
+    }
+    expect(chunks.map((c) => c.chunk_index)).toEqual(chunks.map((_, i) => i));
+    expect(chunks.map((c) => c.content).join('')).toBe(page);
+  });
+
+  it('keeps an over-budget sentence under the cap whole, as before', () => {
+    const sentence = 'word '.repeat(2000).trim();
+    const [c] = chunkMarkdown(sentence, 100);
+    expect(c!.content).toBe(sentence);
+  });
+
+  it('never splits a surrogate pair, and drops a piece that is only whitespace', () => {
+    const md = '😀'.repeat(MAX_CHUNK_CHARS + 5);
+    const chunks = chunkMarkdown(md, 100);
+    expect(chunks.map((c) => cpLen(c.content))).toEqual([MAX_CHUNK_CHARS, 5]);
+    for (const c of chunks) expect(c.content).not.toMatch(/^[\udc00-\udfff]|[\ud800-\udbff]$/);
+    const blankTail = 'x'.repeat(MAX_CHUNK_CHARS) + ' '.repeat(MAX_CHUNK_CHARS) + 'y';
+    expect(chunkMarkdown(blankTail, 100).map((c) => c.content)).toEqual(['x'.repeat(MAX_CHUNK_CHARS), 'y']);
+  });
+
+  it('counts each piece against the per-paper chunk ceiling', () => {
+    const page = '#\n'.repeat(PAGE / 2);
+    const n = Math.ceil(PAGE / MAX_CHUNK_CHARS);
+    expect(chunkMarkdown(page, 800, n)).toHaveLength(n);
+    expect(() => chunkMarkdown(page, 800, n - 1)).toThrow(PdfLimitError);
   });
 });
 

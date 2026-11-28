@@ -432,6 +432,32 @@ TS-only, self-host stack; pre-existing host-specific values in older docs were r
       chunks, in one `LATERAL ... LIMIT 8` query. Python read every chunk of up to 8 other papers, sections
       included, and then kept 8 of each; the pairs sampled are the same.
 
+33. **Chunks are capped at `MAX_CHUNK_CHARS`, and the prompt sanitizers read a bounded window** (security review).
+    The role-marker pattern (`server/src/shared/sanitize.ts`, ported from Python's) lets a marker's leading
+    decoration (whitespace and `> * _ # -`) span lines, so from every line start in a long run of decoration-only or
+    blank lines it rescanned the rest of the run: quadratic, about 30 s for a 200,000-character page. Python split an
+    over-budget paragraph only at sentence punctuation, so such a page became one chunk, and `fenceUntrusted` and
+    `sanitizeInline` ran their passes over the whole text before truncating it, in the API (reply grounding) and the
+    worker (feed, summary, Archivist, contradiction prompts). The changes:
+    - The role-marker pattern skips a line start whose previous line is decoration only (the attempt from that line
+      start already covered the same run), so it is linear. What it strips is unchanged, checked against the old
+      pattern on 20,000 seeded inputs; the sanitize tests and the prompt goldens are unchanged.
+    - `fenceUntrusted` and `sanitizeInline` run their passes on at most `inputWindow(maxLen)` code points
+      (`2 * maxLen + 1024`: 17,024 for a fenced block, 1,424 for a 200-character header field). For ordinary text the
+      output is the one the whole text gave. Text longer than the window always ends with the truncation suffix
+      (`… [truncated]`, or `…` inline), even when what the passes removed (a long decoration run before a marker)
+      leaves it under `maxLen`; a fence tag cut off by the window's end has its bracket escaped as the whole tag
+      would have.
+    - `chunkMarkdown` (`server/src/ingest/chunker.ts`) cuts a chunk longer than `MAX_CHUNK_CHARS` (32,000 code points)
+      into consecutive pieces of that size (never splitting a surrogate pair), each its own chunk with its own index
+      and token count, counted against `MAX_PAPER_CHUNKS`; a piece that is only whitespace is left out. Python kept
+      such a chunk whole. Only a sentence longer than the token budget can reach the cap (a 4,000-token chunk of prose,
+      the largest `chunk_max_tokens`, is under 20,000 code points), and the chunker goldens are unchanged. Chunks
+      stored before the cap keep their length; the window above bounds what the prompts read from them.
+    - Two regexes on model replies had the same shape and are now linear with the same results: the
+      whitespace-before-comma tidy in `validateCitations` (`server/src/conversations/archivist.ts`) starts a match
+      only at the start of a whitespace run, and `classifyContradiction` drops trailing dots with a scan.
+
 ## 3. Rulings made during execution
 
 - **Task 1.** The deploy-test helpers strip `COMPOSE_*` variables from the inherited env and resolve paths against the
