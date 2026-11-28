@@ -9,6 +9,7 @@ import {
 } from './offline-cache'
 import { getDB } from './offline-db'
 import { figureSrc } from './mediaUrl'
+import { RUNTIME_CACHES } from './swRoutes'
 import type { Feed } from '../types'
 
 
@@ -132,16 +133,13 @@ export async function estimateCacheSize(): Promise<{ bytes: number; formatted: s
   return { bytes: 0, formatted: 'unknown' }
 }
 
-// Service worker runtime caches that hold user-private responses (see
-// runtimeCaching in vite.config.ts). Figures are served CacheFirst, so a
-// cached copy skips the server's owner and token checks. The precache, the
-// persona avatars and the font caches are public assets and are kept.
-const USER_PRIVATE_CACHES = ['figure-images']
-
+// Every service worker runtime cache (see swRoutes.ts). A CacheFirst copy is served without the server's session,
+// owner or token checks, so none may outlive the user who filled it. Only the precache (the app shell) is kept.
+// Each cache is deleted on its own, so one failure does not keep the others.
 async function clearRuntimeCaches(): Promise<void> {
   try {
     if (typeof caches === 'undefined' || !caches) return
-    await Promise.all(USER_PRIVATE_CACHES.map(name => caches.delete(name)))
+    await Promise.all(RUNTIME_CACHES.map(name => caches.delete(name).catch(() => false)))
   } catch { /* best-effort: Cache Storage can be blocked or unavailable */ }
 }
 

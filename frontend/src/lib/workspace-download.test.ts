@@ -1,7 +1,6 @@
-// clearOfflineData() must also drop the service worker's user-private
-// runtime cache (figure images are served CacheFirst, so a cached copy skips
-// the server's owner and token checks). Public caches (the precache, the
-// persona avatars and the font caches) are left alone.
+// clearOfflineData() runs at sign-out, at a detected session end and when a different user is adopted. It must
+// drop every service worker runtime cache (a CacheFirst copy is served without the server's session, owner or
+// token checks), and keep only the precache (the app shell).
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 
 const cleared: string[] = []
@@ -15,6 +14,7 @@ const getDB = vi.fn(async () => fakeDb)
 vi.mock('./offline-db', () => ({ getDB: () => getDB() }))
 
 import { clearOfflineData, collectFigureUrls } from './workspace-download'
+import { RUNTIME_CACHES } from './swRoutes'
 import type { Feed, FeedPost } from '../types'
 
 describe('collectFigureUrls', () => {
@@ -42,18 +42,30 @@ describe('clearOfflineData', () => {
     vi.unstubAllGlobals()
   })
 
-  it('deletes the figure-images cache and keeps public caches', async () => {
+  it('deletes every runtime cache and keeps the precache', async () => {
     const del = vi.fn(async () => true)
     vi.stubGlobal('caches', { delete: del })
     await clearOfflineData()
-    const names = del.mock.calls.map(c => (c as unknown[])[0])
-    expect(names).toContain('figure-images')
-    for (const kept of ['persona-avatars', 'google-fonts-stylesheets', 'google-fonts-webfonts']) {
-      expect(names).not.toContain(kept)
+    const names = del.mock.calls.map(c => String((c as unknown[])[0]))
+    for (const name of ['figure-images', 'persona-avatars', 'google-fonts-stylesheets', 'google-fonts-webfonts']) {
+      expect(names).toContain(name)
     }
-    expect(names.some(n => String(n).startsWith('workbox-precache'))).toBe(false)
+    expect([...names].sort()).toEqual([...RUNTIME_CACHES].sort())
+    expect(names.some(n => n.startsWith('workbox-precache'))).toBe(false)
     expect(cleared).toContain('bookmarks')
     expect(cleared).toContain('feeds')
+  })
+
+  it('one cache that fails to delete does not stop the others', async () => {
+    const del = vi.fn(async (name: string) => {
+      if (name === 'persona-avatars') throw new Error('denied')
+      return true
+    })
+    vi.stubGlobal('caches', { delete: del })
+    await clearOfflineData()
+    expect(del).toHaveBeenCalledWith('figure-images')
+    expect(del).toHaveBeenCalledWith('google-fonts-webfonts')
+    expect(cleared).toContain('bookmarks')
   })
 
   it('still clears IndexedDB when Cache Storage is missing or throws', async () => {
@@ -67,7 +79,7 @@ describe('clearOfflineData', () => {
     expect(cleared).toContain('bookmarks')
   })
 
-  it('still deletes the figure cache when IndexedDB fails', async () => {
+  it('still deletes the runtime caches when IndexedDB fails', async () => {
     const del = vi.fn(async () => true)
     vi.stubGlobal('caches', { delete: del })
     getDB.mockRejectedValueOnce(new Error('no indexedDB'))
