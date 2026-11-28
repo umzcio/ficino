@@ -16,7 +16,7 @@ interface Props {
 const AUDIT_LOG_LIMIT = 20
 
 export function AccountTab({ settings: s, onUpdate }: Props) {
-  const { user, provider, signOut } = useAuth()
+  const { user, provider, signOut, signOutError } = useAuth()
   const displayName = (s.user_display_name as string) || ''
   const handle = (s.user_handle as string) || ''
   const initials = displayName
@@ -31,6 +31,19 @@ export function AccountTab({ settings: s, onUpdate }: Props) {
   const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([])
   const [auditLoading, setAuditLoading] = useState(true)
   const [auditError, setAuditError] = useState<string | null>(null)
+  const [signingOut, setSigningOut] = useState(false)
+
+  // Signed out, AuthGate replaces this view; a failure leaves signOutError set
+  // and the user signed in, so the button comes back for another try.
+  async function handleSignOut() {
+    if (signingOut) return
+    setSigningOut(true)
+    try {
+      await signOut()
+    } finally {
+      setSigningOut(false)
+    }
+  }
 
   useEffect(() => {
     let active = true
@@ -169,12 +182,22 @@ export function AccountTab({ settings: s, onUpdate }: Props) {
               </div>
             </div>
             <button
-              onClick={() => signOut()}
-              className="shrink-0 px-3 py-1.5 rounded-md border border-border bg-bg-hover text-[13px] text-text hover:bg-persona-skeptic/10 hover:border-persona-skeptic/40 hover:text-persona-skeptic transition-colors cursor-pointer"
+              onClick={() => { void handleSignOut() }}
+              disabled={signingOut}
+              className="shrink-0 px-3 py-1.5 rounded-md border border-border bg-bg-hover text-[13px] text-text hover:bg-persona-skeptic/10 hover:border-persona-skeptic/40 hover:text-persona-skeptic transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-default"
             >
-              Sign out
+              {signingOut ? 'Signing out…' : signOutError ? 'Try sign-out again' : 'Sign out'}
             </button>
           </div>
+          {signOutError && (
+            <div
+              role="alert"
+              aria-atomic="true"
+              className="mt-3 text-[12px] text-persona-skeptic bg-persona-skeptic/10 border border-persona-skeptic/20 rounded-lg px-3 py-2"
+            >
+              {signOutError}
+            </div>
+          )}
         </Section>
       )}
     </div>

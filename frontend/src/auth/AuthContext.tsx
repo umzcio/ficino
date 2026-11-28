@@ -1,6 +1,13 @@
-import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react'
+import { createContext, useContext, useState, useEffect, useCallback, useRef, type ReactNode } from 'react'
 import { claimOfflineData, releaseOfflineData } from '../lib/offline-owner'
 import { setAuthTokenGetter, request, ApiError, getApiErrorDetail } from '../lib/api'
+import { endServerSession, pendingSignOut } from './serverLogout'
+
+const SIGN_OUT_FAILED =
+  'Sign-out did not finish: the server could not be reached. You are still signed in on this browser. ' +
+  'Sign-out is retried when the connection returns and when the app next opens; you can also try again now.'
+const SIGN_OUT_PENDING_AT_START =
+  'Could not finish signing out the previous session on this browser. Check your connection and reload.'
 
 // Holds the current Supabase access token so api.ts can attach it to the
 // Authorization header synchronously on every request. Refreshed below by
@@ -35,7 +42,12 @@ interface AuthContextValue {
   // verify their email before the session is established. The caller
   // advances to the verify-signup screen in that case.
   signUp: (email: string, password: string, captchaToken?: string) => Promise<{ needsConfirmation: boolean }>
-  signOut: () => Promise<void>
+  // Resolves true once signed out. Under basic auth that needs the server to
+  // end the session; when it cannot, the user stays signed in, signOutError
+  // says so, and the sign-out stays pending (retried on reconnect and at the
+  // next app start, before any session is adopted).
+  signOut: () => Promise<boolean>
+  signOutError: string | null
   sendPasswordReset: (email: string, captchaToken?: string) => Promise<void>
   updatePassword: (newPassword: string) => Promise<void>
   // Verify the 6-digit recovery code from the reset email, then set a new
@@ -63,7 +75,8 @@ const AuthCtx = createContext<AuthContextValue>({
   passwordRecovery: false,
   signIn: async () => {},
   signUp: async () => ({ needsConfirmation: false }),
-  signOut: async () => {},
+  signOut: async () => true,
+  signOutError: null,
   sendPasswordReset: async () => {},
   updatePassword: async () => {},
   verifyRecoveryCode: async () => false,
@@ -100,6 +113,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [passwordRecovery, setPasswordRecovery] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [info, setInfo] = useState<string | null>(null)
+  const [signOutError, setSignOutError] = useState<string | null>(null)
+  // In-memory twin of the stored pending marker, for when localStorage is blocked.
+  const [signOutPending, setSignOutPending] = useState(false)
+  const signOutRunning = useRef(false)
 
   // Every user adoption goes through here: the offline data is wiped first
   // when it belonged to a different user, before any data hook can render it.
@@ -150,6 +167,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
 
         if (p === 'basic') {
+          // A sign-out the server never confirmed ends first: the session
+          // cookie it left behind must not be adopted by whoever opens the app.
+          if (pendingSignOut.isSet()) {
+            if (await endServerSession()) {
+              pendingSignOut.clear()
+            } else {
+              setError(SIGN_OUT_PENDING_AT_START)
+              setLoading(false)
+              return
+            }
+          }
           // Check if we have a valid session
           await loadMe()
           setLoading(false)
@@ -236,6 +264,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email, password }),
         })
+        // The new session cookie replaced any one a failed sign-out left.
+        pendingSignOut.clear()
         await loadMe()
       } catch (err) {
         if (err instanceof ApiError) {
@@ -265,6 +295,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ email, password }),
         })
+        pendingSignOut.clear()
         await loadMe()
         return { needsConfirmation: false }
       } catch (err) {
@@ -424,34 +455,64 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, [provider])
 
-  const signOut = useCallback(async () => {
-    // Wipe per-user IndexedDB and the figure cache before dropping auth state.
-    // None of the offline stores carry a userId key, so leaving them in place
-    // means the next user on this browser sees the prior user's bookmarks /
-    // annotations / etc. during the fetch-in-flight window. Errors are
-    // swallowed — they shouldn't block sign-out, but a failure here means
-    // some stale data may linger.
+  // The server confirmed the session is over: now the app may show it.
+  const finishSignOut = useCallback(() => {
+    pendingSignOut.clear()
+    setSignOutPending(false)
+    setSignOutError(null)
+    setUser(null)
+  }, [])
+
+  // One logout run at a time (a click and a reconnect can overlap).
+  const tryEndSession = useCallback(async (): Promise<boolean> => {
+    if (signOutRunning.current) return false
+    signOutRunning.current = true
+    try {
+      const ended = await endServerSession()
+      if (ended) finishSignOut()
+      else setSignOutError(SIGN_OUT_FAILED)
+      return ended
+    } finally {
+      signOutRunning.current = false
+    }
+  }, [finishSignOut])
+
+  const signOut = useCallback(async (): Promise<boolean> => {
+    // Wipe per-user IndexedDB and the figure cache first, whatever the
+    // server answers: the user asked to leave this device, and none of the
+    // offline stores carry a userId key, so leaving them would show the next
+    // user the prior user's bookmarks / annotations / etc. Errors are
+    // swallowed — some stale data may linger.
     await releaseOfflineData()
     if (provider === 'basic') {
-      // Best-effort: always drop local auth state even if the server call
-      // fails (matches the pre-request() behavior, which never checked
-      // res.ok before clearing the client-side user).
-      try {
-        await request('/auth/logout', { method: 'POST' })
-      } catch { /* ignore — still sign out locally below */ }
-      setUser(null)
+      // The session cookie is HttpOnly: only the server can end the session.
+      // The signed-out state is shown only once it has (see tryEndSession);
+      // until then the sign-out is pending, also across a reload.
+      setSignOutError(null)
+      pendingSignOut.mark()
+      setSignOutPending(true)
+      return tryEndSession()
     } else if (provider === 'supabase') {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const supabase = _supabaseClient as any
       await supabase.auth.signOut()
       setUser(null)
     }
-  }, [provider])
+    return true
+  }, [provider, tryEndSession])
+
+  // A pending sign-out finishes on its own when the connection returns.
+  useEffect(() => {
+    if (provider !== 'basic' || !signOutPending) return
+    const onOnline = () => { void tryEndSession() }
+    window.addEventListener('online', onOnline)
+    return () => window.removeEventListener('online', onOnline)
+  }, [provider, signOutPending, tryEndSession])
 
   return (
     <AuthCtx.Provider value={{
       user, loading, provider, publicDeployment, passwordRecovery,
-      signIn, signUp, signOut, sendPasswordReset, updatePassword,
+      signIn, signUp, signOut, signOutError, sendPasswordReset, updatePassword,
       verifyRecoveryCode, verifySignupCode, verifyInviteCode,
       error, info,
     }}>

@@ -505,6 +505,22 @@ TS-only, self-host stack; pre-existing host-specific values in older docs were r
     A deployment that sets `CORS_ORIGINS` (or `ALLOWED_HOSTS`) to the names it is really reached under, as the
     tailnet node and the e2e stack do, behaves exactly as before.
 
+36. **Sign-out waits for the server under basic auth** (security review). The frontend's `signOut` ignored a failed
+    `POST /auth/logout` and showed the login page anyway, while the HttpOnly session cookie and its session row stayed
+    valid, so the next person to open the app in that browser profile was signed in as the previous user. The changes
+    (`frontend/src/auth/AuthContext.tsx`, `frontend/src/auth/serverLogout.ts`, the Session section of
+    `frontend/src/components/Settings/AccountTab.tsx`):
+    - The signed-out state is shown only after the server confirmed the logout, or answered 401 (the session is
+      already invalid). The request is retried twice; after a 403 (the CSRF token cookie missing) a GET mints a new
+      token cookie before the retry.
+    - When the logout still fails (offline, a 5xx, a dropped connection), the user stays signed in and the Session
+      section says so in an alert, with a button to try again. The offline data is wiped either way.
+    - The unconfirmed sign-out is remembered in `localStorage` (best-effort) and in memory. It is retried when the
+      browser comes back online, and at the next app start before `/auth/me` is asked: if it still fails there, no
+      session is adopted and the login page says the previous session could not be signed out. A new sign-in or
+      registration clears it, since its cookie replaces the old one.
+    `AUTH_PROVIDER=none` has no sign-out and never sends the request; the server is unchanged.
+
 ## 3. Rulings made during execution
 
 - **Task 1.** The deploy-test helpers strip `COMPOSE_*` variables from the inherited env and resolve paths against the
