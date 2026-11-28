@@ -189,6 +189,9 @@ describe('countTokens', () => {
 });
 
 describe('countTokens bounded cost', () => {
+  // The reference encoder is quadratic on long pieces (seconds per test, more on a loaded CI runner); these tests
+  // check equality, not speed, so they get room beyond vitest's 5 s default. The timing tests below keep their own bounds.
+  const REFERENCE_TIMEOUT_MS = 30_000;
   // The unbounded reference: js-tiktoken's own encoder on the whole text.
   let ref: Tiktoken | null = null;
   const plain = (text: string): number => {
@@ -214,7 +217,7 @@ describe('countTokens bounded cost', () => {
       '$$\\sum_{i=1}^{n} x_i^2$$ (see Fig. 3a); α=0.05, p<.001…',
     ];
     for (const s of samples) expect(countTokens(s)).toBe(plain(s));
-  });
+  }, REFERENCE_TIMEOUT_MS);
 
   it('equals the unbounded encoder on seeded random text', () => {
     const alphabet = [...'aZ09 \t\r\n.,;-\'"()[]{}$\\/_<|>', 'é', 'ß', '東', 'ж', '😀', '𝔘', '\u00a0', '\u2028', 'ﷺ', "'s", "'ll", '<|endoftext|>'];
@@ -229,7 +232,7 @@ describe('countTokens bounded cost', () => {
       for (let i = 0; i < len; i++) s += alphabet[rand(alphabet.length)]!.repeat(1 + (rand(10) === 0 ? rand(60) : 0));
       expect(countTokens(s)).toBe(plain(s));
     }
-  });
+  }, REFERENCE_TIMEOUT_MS);
 
   it('counts 100k identical letters in well under 2 s', () => {
     const t = performance.now();
@@ -249,7 +252,7 @@ describe('countTokens bounded cost', () => {
     // 2001 astral chars: one piece over the cap; a split mid-pair would encode U+FFFD bytes instead.
     const s = '😀'.repeat(2001);
     expect(countTokens(s)).toBe(plain('😀'.repeat(2000)) + plain('😀'));
-  });
+  }, REFERENCE_TIMEOUT_MS);
 
   it('chunks markdown containing a 60k-space line in well under 2 s', () => {
     const md = `# Introduction\n\nSome text here.\n\na${' '.repeat(60_000)}b\n\nMore text.\n`;
