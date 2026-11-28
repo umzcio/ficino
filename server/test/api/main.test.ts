@@ -55,7 +55,7 @@ describe('startApi', () => {
       PORT: '0',
       API_HOST: '127.0.0.1',
       LOG_LEVEL: 'silent',
-      CORS_ORIGINS: 'https://ficino.example',
+      CORS_ORIGINS: 'https://ficino.lab.test',
     });
     const port = api.port;
     const get = (host: string) =>
@@ -67,8 +67,46 @@ describe('startApi', () => {
         req.on('error', reject);
       });
     expect(await get(`127.0.0.1:${port}`)).toBe(200); // what `wget http://127.0.0.1:8000/health` sends
-    expect(await get('ficino.example')).toBe(200); // what the web nginx sends (Host $host)
+    expect(await get('ficino.lab.test')).toBe(200); // what the web nginx sends (Host $host)
     expect(await get(`attacker.example:${port}`)).toBe(421);
+  });
+
+  it('started without CORS_ORIGINS, answers only loopback names and allows no cross-origin caller', async () => {
+    const scratch = await createScratchDb();
+    drop = scratch.drop;
+    api = await startApi({
+      DATABASE_URL: scratch.url,
+      PORT: '0',
+      API_HOST: '127.0.0.1',
+      LOG_LEVEL: 'silent',
+      ENVIRONMENT: 'production',
+      SIGNED_URL_KEY: 'test-signing-key',
+    });
+    const port = api.port;
+    const get = (host: string, origin?: string) =>
+      new Promise<{ status: number; acao: string | string[] | undefined }>((resolve, reject) => {
+        const headers: Record<string, string> = { host };
+        if (origin) headers.origin = origin;
+        const req = http.get({ host: '127.0.0.1', port, path: '/health', headers }, (res) => {
+          res.resume();
+          resolve({ status: res.statusCode ?? 0, acao: res.headers['access-control-allow-origin'] });
+        });
+        req.on('error', reject);
+      });
+    expect((await get(`127.0.0.1:${port}`)).status).toBe(200);
+    expect((await get(`localhost:${port}`)).status).toBe(200);
+    for (const host of ['ficino.ai', 'ficino.app', `ficino.ai:${port}`, 'ficino.example']) {
+      expect((await get(host)).status, host).toBe(421);
+    }
+    const cross = await get(`localhost:${port}`, 'https://ficino.app');
+    expect(cross.status).toBe(200);
+    expect(cross.acao).toBeUndefined();
+  });
+
+  it('refuses to start with the old placeholder CORS_ORIGINS', async () => {
+    await expect(
+      startApi({ DATABASE_URL: 'postgresql://unused', PORT: '0', API_HOST: '127.0.0.1', LOG_LEVEL: 'silent', CORS_ORIGINS: 'https://ficino.example' }),
+    ).rejects.toThrow('CORS_ORIGINS entry https://ficino.example is a placeholder');
   });
 
   it('binds 127.0.0.1 when API_HOST is unset, and ignores the generic HOST variable', async () => {

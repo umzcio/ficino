@@ -485,6 +485,25 @@ TS-only, self-host stack; pre-existing host-specific values in older docs were r
     - The reading-gap alert (`server/src/tasks/alerts.ts`) also matches a paper whose bounded title a cite contains,
       so a long or multi-line title still matches its post's cite.
     Titles, authors and `paper_ref` values stored before this keep their text; the prompts sanitize them on the way in.
+35. **`CORS_ORIGINS` has no default, and placeholder names are refused** (security review). Python defaulted
+    `CORS_ORIGINS` to the former hosted service's two origins, and the port kept that default; `.env.example` shipped
+    `https://ficino.example`. Since item 19 every `CORS_ORIGINS` hostname is also a Host name the api answers to, so
+    an install that left the variable unset, or copied the example unchanged, put names it does not own on its
+    DNS-rebinding allow-list, and whoever answers the browser's DNS could point them at the install. The changes
+    (`server/src/config.ts`):
+    - Unset or blank `CORS_ORIGINS` is no origins: outside development the api sends no CORS allow headers to any
+      origin, and the Host allow-list is the loopback names plus `ALLOWED_HOSTS`. In development the dev origins are
+      still added, as before.
+    - An entry of `CORS_ORIGINS` or `ALLOWED_HOSTS` whose host is a reserved documentation name (`example`,
+      `example.com`, `example.net`, `example.org` or a subdomain of one, RFC 2606) stops the api, the worker and the
+      CLIs at start with a message naming the entry and what to set instead. Such a value can only be a placeholder,
+      and refusing it is louder than ignoring it: an `.env` copied from an older example stops with the fix in the
+      message instead of quietly running with a setting that no longer means what it says.
+    - `.env.example` sets `CORS_ORIGINS=http://localhost:8080`, the URL the loopback install is browsed at, whose
+      host is already allowed. The deploy tests check that the example's active `CORS_ORIGINS` names loopback hosts
+      only and that `ALLOWED_HOSTS` stays empty there.
+    A deployment that sets `CORS_ORIGINS` (or `ALLOWED_HOSTS`) to the names it is really reached under, as the
+    tailnet node and the e2e stack do, behaves exactly as before.
 
 ## 3. Rulings made during execution
 
@@ -560,7 +579,7 @@ TS-only, self-host stack; pre-existing host-specific values in older docs were r
 | 05 | ElevenLabs voices risk and the unrun smoke | Run by the controller with the owner's new key; results below |
 | spec | PG19 re-check | pgvector has no pg19 image: stays on `pgvector/pgvector:pg18`; a later major is a dump/restore |
 | spec | Frontend dead Supabase/Turnstile/Railway code | Skipped: recorded for the frontend redo |
-| all | Deferred minors in carryovers 01-05 | Kept as listed there; none blocks. Named: the broken eslint config, `startApi`'s `undefined` spread, the SaaS `CORS_ORIGINS` code default (`.env.example` sets it; the e2e compose sets it inline), the frontend's Node 20 build image |
+| all | Deferred minors in carryovers 01-05 | Kept as listed there; none blocks. Named: the broken eslint config, `startApi`'s `undefined` spread, the SaaS `CORS_ORIGINS` code default (`.env.example` sets it; the e2e compose sets it inline; since removed, §2 item 35), the frontend's Node 20 build image |
 
 ## 5. Acceptance gate results
 

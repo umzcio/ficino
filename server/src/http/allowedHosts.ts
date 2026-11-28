@@ -20,6 +20,8 @@ function originHost(origin: string): string {
  * The Host names the API answers to: loopback (the container healthcheck calls 127.0.0.1), the hostnames of
  * CORS_ORIGINS (the web nginx passes the browser's Host, which for a same-origin deployment is the origin's
  * host), the dev origins' hosts in development, and ALLOWED_HOSTS. Null when ALLOWED_HOSTS is `*` (no check).
+ * Only names the operator set get past loopback: CORS_ORIGINS has no default, and `loadConfig` refuses reserved
+ * example names in both variables.
  */
 export function allowedHostSet(config: Pick<Config, 'allowedHosts' | 'corsOrigins' | 'environment'>): Set<string> | null {
   if (config.allowedHosts === '*') return null;

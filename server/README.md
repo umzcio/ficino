@@ -57,6 +57,12 @@ set in the image only). Its `HEALTHCHECK` probes `/health` every 10 s with a 30 
 `ENVIRONMENT=production` so a bare `docker run` fails closed (no dev CORS; `SIGNED_URL_KEY` required). For a local
 `docker run`, pass `-e ENVIRONMENT=development` to get dev CORS.
 
+The api answers 421 to any `Host` but `localhost`, `127.0.0.1`, `::1`, the hostnames of `CORS_ORIGINS` and the names in
+`ALLOWED_HOSTS` (its DNS-rebinding guard). `CORS_ORIGINS` has no default: unset or empty, the api allows no
+cross-origin caller and answers to loopback names only. Set it to the URL people browse to when that is not
+`localhost`. The api and worker refuse to start when either variable names a reserved example domain (`example`,
+`example.com`, `.net`, `.org` and their subdomains), since such a value is a placeholder no deployment owns.
+
 ## Migrations
 
 `migrations/NNNN_name.sql` files are applied in order by `src/db/migrate.ts`, each in its own transaction, and recorded

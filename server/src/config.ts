@@ -15,6 +15,10 @@ export interface Config {
   authProvider: 'none' | 'basic';
   allowRegistration: boolean;
   publicDeployment: boolean;
+  /**
+   * `CORS_ORIGINS`: the browser origins allowed to call the api cross-origin outside development; their hostnames are
+   * also allowed Host names. Default none (loopback names only). Reserved example names are refused.
+   */
   corsOrigins: string[];
   /**
    * `ALLOWED_HOSTS`: Host names the API answers to beyond loopback and the CORS_ORIGINS (and, in development,
@@ -161,6 +165,44 @@ function pdfThreadHeapMb(n: number): number {
 /** The browser origins allowed in development (CORS, and their hosts for the host check). */
 export const DEV_ORIGINS = ['http://localhost:3000', 'http://localhost:5173', 'http://localhost:8000'];
 
+/**
+ * The reserved documentation names (RFC 2606): `example` and `example.com`/`.net`/`.org`, with their subdomains. No
+ * deployment owns one, so on the Host allow-list such a name is only a placeholder that anyone controlling a
+ * browser's DNS answers could point at this server (DNS rebinding).
+ */
+const PLACEHOLDER_HOST_RE = /(^|\.)example(\.(com|net|org))?$/;
+
+function isPlaceholderHost(host: string): boolean {
+  return PLACEHOLDER_HOST_RE.test(host);
+}
+
+/**
+ * `CORS_ORIGINS`: a comma list of browser origins, blanks dropped; unset or blank is none. Every origin's host is
+ * also a Host name the api answers to (`http/allowedHosts.ts`), so a placeholder name stops the process. An entry
+ * that is not an origin URL is reported by `createApp`.
+ */
+function corsOrigins(raw: string): string[] {
+  const entries = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const e of entries) {
+    let host: string | null = null;
+    try {
+      host = normalizeHost(new URL(e).host);
+    } catch {
+      // not an origin: createApp reports it
+    }
+    if (host !== null && isPlaceholderHost(host)) {
+      throw new Error(
+        `CORS_ORIGINS entry ${e} is a placeholder (example domains name no real deployment): set CORS_ORIGINS to ` +
+          'the URL people browse to (http://localhost:8080 for the loopback install) or leave it empty',
+      );
+    }
+  }
+  return entries;
+}
+
 /** `ALLOWED_HOSTS`: a comma list of host names (a port is ignored, IPv6 with or without brackets), or `*`. */
 function allowedHosts(raw: string): string[] | '*' {
   const entries = raw
@@ -173,6 +215,12 @@ function allowedHosts(raw: string): string[] | '*' {
     const unbracketedV6 = !e.startsWith('[') && e.indexOf(':') !== e.lastIndexOf(':');
     const host = normalizeHost(unbracketedV6 ? `[${e}]` : e);
     if (host === null) throw new Error(`ALLOWED_HOSTS entry is not a host name: ${e}`);
+    if (isPlaceholderHost(host)) {
+      throw new Error(
+        `ALLOWED_HOSTS entry ${e} is a placeholder (example domains name no real deployment): list the names ` +
+          'browsers really use to reach the api, or leave it empty',
+      );
+    }
     return host;
   });
 }
@@ -223,10 +271,9 @@ export function loadConfig(env: Env = process.env, log: ConfigLog = logger): Con
     // The same parser gates every reassert of the operator env (settings/schema.ts), so the write lock and
     // stored-override resolution can never disagree about a spelling.
     publicDeployment: isPublicDeployment(env),
-    corsOrigins: str(env, 'CORS_ORIGINS', 'https://ficino.app,https://ficino.ai')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
+    // No built-in origins (Python's default was the hosted service's): every CORS origin's host is also a Host name
+    // the api answers to, so a default would allow names this install never chose.
+    corsOrigins: corsOrigins(str(env, 'CORS_ORIGINS', '')),
     allowedHosts: allowedHosts(str(env, 'ALLOWED_HOSTS', '')),
     trustedProxies: trustedProxies(str(env, 'TRUSTED_PROXIES', '')),
     cookieDomain: str(env, 'COOKIE_DOMAIN', ''),
