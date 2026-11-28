@@ -73,7 +73,10 @@ cp deploy/<loopback|tailnet>/docker-compose.override.example.yml docker-compose.
 ## Behind your own reverse proxy
 
 With `AUTH_PROVIDER=basic`, the api limits logins (5 per 15 minutes) and registrations (3 per hour)
-per client address, and records that address in the audit log. It takes the address from the
+per client address, and records that address in the audit log. An IPv6 client counts as its /64, since one
+subscriber can send from any address in it. Failed logins are also limited per account (10 per 15 minutes from
+all clients together); a client that signed in to the account in the last 30 days may still sign in while that
+limit is reached. It takes the address from the
 `X-Real-IP` the web nginx sets, but only when the request comes from a peer in `TRUSTED_PROXIES`
 (default: loopback and the private ranges, which covers web on the compose network); from any other
 peer it uses the peer itself.

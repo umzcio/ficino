@@ -521,6 +521,27 @@ TS-only, self-host stack; pre-existing host-specific values in older docs were r
       registration clears it, since its cookie replaces the old one.
     `AUTH_PROVIDER=none` has no sign-out and never sends the request; the server is unchanged.
 
+37. **Login and registration limits count an IPv6 client by its /64, and failed logins are limited per account**
+    (security review). Python keyed the login (5 per 15 minutes) and registration (3 per hour) limits on the full
+    client address and had no per-account limit, and the port kept both. A client given an IPv6 prefix can send each
+    request from a new address, so neither limit applied to it, and guesses at one account spread over many clients
+    were unbounded. The changes (`server/src/http/rateLimit.ts`, `server/src/auth/loginThrottle.ts`,
+    `server/src/auth/basicRoutes.ts`):
+    - `ipRateLimit` keys an IPv6 client on its /64 (`ratelimit:<action>:ip:2001:db8:1:2::/64`); an IPv4-mapped
+      address, dotted or hex, counts as its IPv4 address; IPv4 keys are unchanged. Both `ipRateLimit` routes
+      (login, register) use it. The audit log still records the full address.
+    - `POST /auth/login` also counts each attempt against the account (the trimmed, lower-cased email, stored only as
+      a SHA-256 hash under `ratelimit:login:account:`) before the password is checked, and gives the attempt back when
+      the password matches, so only failures count and concurrent guesses cannot overshoot. More than 10 failures in
+      a 15-minute window answers 429 with the per-client message, for unknown emails exactly as for real ones. The
+      window is fixed from the first failure and attempts while it is reached do not extend it.
+    - A client (IPv4 address or IPv6 /64) that signed in to the account within 30 days is remembered
+      (`ratelimit:login:known:`, a hash of the account and client) and may still reach the password check while the
+      account limit is reached, so a lock set off by others does not keep the owner out from their usual network.
+      Its own guesses stay under the per-client limit and still count against the account.
+    The rows live in `rate_limits` and the hourly prune removes them once their window ends. `AUTH_PROVIDER=none` has
+    no login route and is unchanged.
+
 ## 3. Rulings made during execution
 
 - **Task 1.** The deploy-test helpers strip `COMPOSE_*` variables from the inherited env and resolve paths against the

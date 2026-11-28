@@ -142,7 +142,7 @@ Each persona can be enabled/disabled and configured via Settings. You can reply 
 - **Two providers**: `AUTH_PROVIDER=none` (the default: a single owner, no login) or `basic` (email/password accounts)
 - **Basic auth**: bcrypt password hashes, sessions stored in Postgres (HTTP-only cookie, 7-day sliding expiry); the first account may always register, later ones only with `ALLOW_REGISTRATION=true`
 - **CSRF**: double-submit cookie on every state-changing request except login and registration; rejections are logged (`csrf_rejected`)
-- **Rate limits**: per-user daily budgets kept in Postgres under `basic` (uploads, generations, posts, summaries, replies, DMs, audio)
+- **Rate limits**: per-user daily budgets kept in Postgres under `basic` (uploads, generations, posts, summaries, replies, DMs, audio); login and registration limits per client (IPv4 address or IPv6 /64), and failed logins per account
 
 ### PWA + Offline Mode
 - **Installable**: add to home screen on iOS/Android, standalone fullscreen app — no App Store
