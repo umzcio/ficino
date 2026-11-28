@@ -11,6 +11,8 @@ import {
   createAlert,
   dedupeHash,
 } from '../../src/tasks/alerts.js';
+import { buildShortCite } from '../../src/feed/personas.js';
+import type { Chunk } from '../../src/feed/types.js';
 import { HANDLERS, type WorkerDeps } from '../../src/worker/handlers.js';
 import { resetDb, seedUsers, testSql, type Seeded } from '../helpers/db.js';
 import { fakeProviders } from '../helpers/fakeProviders.js';
@@ -317,6 +319,18 @@ describe('checkPostFeed', () => {
       metadata: { paper_id: gap, paper_title: 'Gap Paper' },
       dedupe_hash: dedupeHash('reading_gap', gap),
     });
+  });
+
+  it('matches reading_gap on the bounded cite of a long multi-line title (deliberate change 34)', async () => {
+    const title = 'Long\n  Title ' + 'w'.repeat(400);
+    const gap = await paper(s.user_a, s.workspace_a, { title, daysOld: 0 });
+    const ref = buildShortCite({ paper_authors: [], paper_title: title, paper_year: 2024 } as unknown as Chunk);
+    const f = await addFeed(s.user_a, [{ id: 1, post_type: 'post', paper_ref: ref }]);
+    const h = harness();
+    await checkPostFeed({ feed_id: f }, h.ctx, h.deps);
+    const rows = await alerts();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ alert_type: 'reading_gap', metadata: { paper_id: gap } });
   });
 
   it('skips a missing feed and an empty one', async () => {

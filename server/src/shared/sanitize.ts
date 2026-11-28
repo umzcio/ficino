@@ -132,4 +132,15 @@ export function sanitizeInline(text: string | null | undefined, maxLen = 200): s
   return s;
 }
 
+/**
+ * The first `maxLen` code points of `text` with role markers stripped and fence tags escaped (a tag the cut broke off
+ * included), line breaks kept: for an untrusted excerpt that a caller keeps on one line another way, such as a JSON
+ * string literal in a prompt. Ordinary text gives exactly its first `maxLen` code points.
+ */
+export function scrubUntrusted(text: string, maxLen: number): string {
+  const head = pySlice(text, 0, maxLen);
+  const cleaned = escapeFenceTags(stripRoleMarkers(head));
+  return head.length < text.length ? escapeTrailingPartialTag(cleaned) : cleaned;
+}
+
 export { MAX_BLOCK_LEN };

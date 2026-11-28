@@ -4,6 +4,7 @@ import type postgres from 'postgres';
 import type { Sql } from '../db/sql.js';
 import { classifyContradiction, generatePersonaPost } from '../feed/llmPost.js';
 import {
+  citeTitle,
   loadPersonas,
   planFeedPosts,
   POST_TYPE_WEIGHTS,
@@ -264,7 +265,8 @@ function toFeedFigure(storage: FigureUrlSigner, r: FigureRow): FeedFigure {
     description: r.description || '',
     claim_summary: r.claim_summary || '',
     figure_index: r.figure_index,
-    paper_ref: r.paper_title || r.paper_filename,
+    // One bounded line (deliberate change 34): it becomes the post's figure_caption tail and, with no cite, its paper_ref.
+    paper_ref: citeTitle(r.paper_title) || citeTitle(r.paper_filename) || null,
     figure_type: r.figure_type,
     caption: r.caption || '',
     figure_number: r.figure_number || '',

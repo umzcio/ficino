@@ -1,9 +1,10 @@
 // Port of worker/lib/persona.py build_post_prompt and its helpers (_format_*, _fetch_chunks_by_ids).
 import type { Sql } from '../db/sql.js';
-import { fenceUntrusted, sanitizeInline } from '../shared/sanitize.js';
+import { fenceUntrusted, sanitizeInline, scrubUntrusted } from '../shared/sanitize.js';
 import { choice, randInt, type Rng } from '../shared/random.js';
 import { pyJsonString, pySlice, pyStr } from '../shared/pystr.js';
 import { buildShortCite } from './personas.js';
+import { PRIOR_POST_LINE_CHARS } from './slots.js';
 import type { Chunk, Contradiction, FeedFigure, Personas, Post } from './types.js';
 
 /** Python `a or b` for the paper_title / paper_filename fallback (empty string falls through). */
@@ -146,7 +147,13 @@ export async function buildPostPrompt(a: BuildPostPromptArgs): Promise<string> {
 
   let priorPostsSection = '';
   if (a.priorPostsSummary && a.priorPostsSummary.length > 0) {
-    const lines = a.priorPostsSummary.filter((l) => l).map((l) => `- ${l}`).join('\n');
+    // Deliberate change 34: each line is instruction-level text built from paper- and model-derived strings, so it is
+    // sanitized and capped here too, whoever built it (priorPostsSummary's lines already fit and pass unchanged).
+    const lines = a.priorPostsSummary
+      .map((l) => sanitizeInline(l, PRIOR_POST_LINE_CHARS))
+      .filter((l) => l)
+      .map((l) => `- ${l}`)
+      .join('\n');
     priorPostsSection =
       '\n\nPRIOR POSTS IN THIS FEED (cover ground these haven\'t — do not ' +
       'restate these claims, cite their numbers, or pick their angle):\n' +
@@ -210,7 +217,9 @@ IMPORTANT: "thread_posts" must be an array of ${threadCount} strings. Each strin
       const quotedHandle = personas.get(quotedPersona)?.handle ?? '@unknown';
       const fencedQuoted = fenceUntrusted(pySlice(quotedContent, 0, 500));
       const safeHandle = pyJsonString(quotedHandle);
-      const safeContent = pyJsonString(pySlice(quotedContent, 0, 150) + '...');
+      // Deliberate change 34: the excerpt is model output a paper can steer and sits outside any fence, so role markers
+      // are stripped and fence tags escaped (scrubUntrusted); ordinary text is the same 150 code points as before.
+      const safeContent = pyJsonString(scrubUntrusted(quotedContent, 150) + '...');
       base += `React to this post by another persona by quote-tweeting it:
 
 ORIGINAL POST by ${quotedPersona}:

@@ -2,6 +2,7 @@
 import type { Sql } from '../db/sql.js';
 import { choices, sample, type Rng } from '../shared/random.js';
 import { pyRound, pySlice, pySplit } from '../shared/pystr.js';
+import { MAX_AUTHOR_CHARS, MAX_TITLE_CHARS, oneLine } from '../shared/cite.js';
 import { capSection, POST_SOURCE_CONTENT_CHARS } from '../shared/section.js';
 import type { Assignment, Chunk, Personas, Post } from './types.js';
 
@@ -109,6 +110,8 @@ export function assignPostCategory(personaKey: string, postType: string): string
 /**
  * `_build_short_cite`: "Smith et al. 2024" style. Deliberate change 4: Python raises IndexError on a
  * whitespace-only first author (`"  ".split()[-1]`); here that author falls through to the title branch.
+ * Deliberate change 34: the author token and the title (or file name) are paper-controlled, so each is put on one line
+ * and capped (`oneLine`) before it becomes a post's paper_ref; a title blank after that falls through like an empty one.
  */
 export function buildShortCite(chunk: Chunk): string {
   const authors = chunk.paper_authors ?? [];
@@ -117,14 +120,19 @@ export function buildShortCite(chunk: Chunk): string {
     const first = String(authors[0]);
     const parts = pySplit(first);
     if (!['unknown', 'unknown authors', ''].includes(first.toLowerCase()) && parts.length > 0) {
-      let cite = `${parts[parts.length - 1]}${authors.length > 1 ? ' et al.' : ''}`;
+      let cite = `${oneLine(parts[parts.length - 1]!, MAX_AUTHOR_CHARS)}${authors.length > 1 ? ' et al.' : ''}`;
       if (year) cite += ` ${year}`;
       return cite;
     }
   }
-  const title = chunk.paper_title || chunk.paper_filename || 'Unknown';
+  const title = citeTitle(chunk.paper_title) || citeTitle(chunk.paper_filename) || 'Unknown';
   if (year) return `${title} (${year})`;
   return title;
+}
+
+/** A title or file name as a cite shows it: one line, at most `MAX_TITLE_CHARS`; '' for none. */
+export function citeTitle(title: string | null | undefined): string {
+  return title ? oneLine(String(title), MAX_TITLE_CHARS) : '';
 }
 
 /** `eligible_persona_keys`: a non-empty enabled set is a pure intersection; otherwise only feed-eligible personas. */

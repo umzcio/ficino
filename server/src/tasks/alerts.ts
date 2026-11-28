@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import type { Sql } from '../db/sql.js';
 import { classifyContradictionsBatch } from '../feed/llmPost.js';
+import { citeTitle } from '../feed/personas.js';
 import type { JobContext } from '../jobs/context.js';
 import { loadJobSettings } from '../providers/config.js';
 import { STUB_USER_ID } from '../shared/constants.js';
@@ -223,7 +224,9 @@ export async function checkPostFeed(
         WHERE ps.id IS NULL AND p.status = 'complete' AND p.user_id = ${ownerId}`;
       for (const paper of unsummarized) {
         const title = (paper.title as string | null) || (paper.filename as string);
-        if ([...paperRefs].some((ref) => ref.includes(title))) {
+        // A cite holds its title as one bounded line (deliberate change 34), so match that form too.
+        const cited = citeTitle(title);
+        if ([...paperRefs].some((ref) => ref.includes(title) || (cited !== '' && ref.includes(cited)))) {
           await createAlert(sql, {
             userId: ownerId,
             alertType: 'reading_gap',

@@ -458,6 +458,34 @@ TS-only, self-host stack; pre-existing host-specific values in older docs were r
       whitespace-before-comma tidy in `validateCitations` (`server/src/conversations/archivist.ts`) starts a match
       only at the start of a whitespace run, and `classifyContradiction` drops trailing dots with a scan.
 
+34. **Citation text is one bounded line, and persona prompts sanitize prior posts and the quoted excerpt** (security
+    review). Python's metadata extractor stored the model's title and authors as echoed, any length and line count;
+    `_build_short_cite` copied the title (or, with no title, the upload's file name) onto every post citing a paper
+    with no usable author line, and `build_post_prompt` quoted each earlier post's `paper_ref`, and the first 90
+    characters of its content, in the PRIOR POSTS section outside any `<untrusted>` fence, so paper text could read as
+    instructions to later persona calls. The quote template's `quoting_content` likewise carried 150 characters of the
+    quoted post with only JSON escaping. The changes (`oneLine`, `MAX_TITLE_CHARS` = 300, `MAX_AUTHOR_CHARS` = 200 and
+    `MAX_CITE_CHARS` = 320 code points in `server/src/shared/cite.ts`):
+    - `extractMetadata` (`server/src/ingest/metadata.ts`) stores the title and each author on one line (every
+      whitespace run, line breaks included, one space; ends stripped) and cut to its cap with a closing ellipsis. A
+      title blank after that is `null`. Ordinary single-spaced titles and names are unchanged.
+    - `buildShortCite` (`server/src/feed/personas.ts`) puts the author token and the title or file name through the
+      same rule, so a cite is at most about `MAX_TITLE_CHARS` plus its year; a title blank after that falls through to
+      the file name, then `Unknown`. The short-cite goldens are unchanged. `groundPost` (`server/src/feed/slots.ts`)
+      bounds any string `paper_ref` to `MAX_CITE_CHARS`, which also covers one taken from a figure or kept from the
+      model's reply, and a feed figure's `paper_ref` is the bounded title or file name (`server/src/tasks/feed.ts`).
+    - `priorPostsSummary` passes the `paper_ref` (cap 120), the 90-character content excerpt (cap 90) and the handle
+      (cap 60) through `sanitizeInline`, and `buildPostPrompt` passes each PRIOR POSTS line through it again (cap 300),
+      so every line is one line with no role marker or fence tag whoever built it; a line blank after that is dropped.
+      Python only replaced the excerpt's newlines, so a summary line now also differs where the excerpt has a run of
+      whitespace or ends in whitespace. The prompt goldens are unchanged.
+    - The quote template's `quoting_content` is the quoted post's first 150 code points with role markers stripped
+      and fence tags escaped (`scrubUntrusted` in `server/src/shared/sanitize.ts`), then JSON-escaped as before; line
+      breaks are kept, so ordinary text and the quote goldens are unchanged.
+    - The reading-gap alert (`server/src/tasks/alerts.ts`) also matches a paper whose bounded title a cite contains,
+      so a long or multi-line title still matches its post's cite.
+    Titles, authors and `paper_ref` values stored before this keep their text; the prompts sanitize them on the way in.
+
 ## 3. Rulings made during execution
 
 - **Task 1.** The deploy-test helpers strip `COMPOSE_*` variables from the inherited env and resolve paths against the
