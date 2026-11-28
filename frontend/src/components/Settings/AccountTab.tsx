@@ -5,6 +5,7 @@ import { Spinner, EmptyState } from '../_shared/AsyncState'
 import { useAuth } from '../../auth/AuthContext'
 import { getMe, listAuditLog, getApiErrorDetail, type UserProfile, type AuditLogEntry } from '../../lib/api'
 import { timeAgo } from '../../lib/timeAgo'
+import { PROFILE_FIELD_MAX_CHARS } from '../../lib/inputLimits'
 
 interface Props {
   settings: Record<string, unknown>
@@ -83,6 +84,7 @@ export function AccountTab({ settings: s, onUpdate }: Props) {
               <div className="text-[11px] text-text-muted mb-0.5">Display Name</div>
               <EditableField
                 label="Display Name"
+                maxLength={PROFILE_FIELD_MAX_CHARS}
                 value={displayName || 'You'}
                 onSave={(v) => onUpdate({ user_display_name: v })}
               />
@@ -96,6 +98,7 @@ export function AccountTab({ settings: s, onUpdate }: Props) {
               <div className="text-[11px] text-text-muted mb-0.5">Handle</div>
               <EditableField
                 label="Handle"
+                maxLength={PROFILE_FIELD_MAX_CHARS}
                 value={handle || '@you'}
                 prefix="@"
                 onSave={(v) => onUpdate({ user_handle: v })}

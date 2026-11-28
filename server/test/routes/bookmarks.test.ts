@@ -159,3 +159,54 @@ describe('bookmarks', () => {
     expect(rows).toHaveLength(1);
   });
 });
+
+describe('bookmarks: size bounds (security review)', () => {
+  const CAP = 131_072;
+  async function legacy(insert: () => Promise<unknown>) {
+    await sql`ALTER TABLE bookmarks DROP CONSTRAINT bookmarks_snapshot_size`;
+    try {
+      await insert();
+    } finally {
+      await sql`ALTER TABLE bookmarks ADD CONSTRAINT bookmarks_snapshot_size CHECK (octet_length(post_snapshot::text) <= 131072) NOT VALID`;
+    }
+  }
+  const rows = async () => Number((await sql`SELECT COUNT(*) AS n FROM bookmarks WHERE user_id = ${USER_A_ID}`)[0]!.n);
+
+  it('a snapshot over the cap is 413, nothing stored', async () => {
+    const r = await asA().post('/bookmarks', { feed_id: seeded.feed_a, post_index: 0, post_snapshot: { content: 'x'.repeat(CAP) } });
+    expect(r.status).toBe(413);
+    expect(await r.json()).toEqual({ detail: 'Bookmarked post is too large' });
+    expect(await rows()).toBe(0);
+  });
+
+  it('the cap is measured as stored: compact JSON under it whose stored text is over it is 413 too', async () => {
+    const snap = Object.fromEntries(Array.from({ length: 11_000 }, (_, i) => [`k${String(i).padStart(5, '0')}`, 1]));
+    expect(Buffer.byteLength(JSON.stringify(snap))).toBeLessThan(CAP);
+    const r = await asA().post('/bookmarks', { feed_id: seeded.feed_a, post_index: 0, post_snapshot: snap });
+    expect(r.status).toBe(413);
+    expect(await rows()).toBe(0);
+  });
+
+  it('an ordinary snapshot is stored as before', async () => {
+    const r = await asA().post('/bookmarks', { feed_id: seeded.feed_a, post_index: 0, post_snapshot: { content: 'x'.repeat(20_000) } });
+    expect(r.status).toBe(201);
+  });
+
+  it('GET /bookmarks returns newest first up to a byte budget and skips rows stored over the cap', async () => {
+    await legacy(
+      () => sql`INSERT INTO bookmarks (user_id, feed_id, post_index, post_snapshot, bookmarked_at)
+                VALUES (${USER_A_ID}, ${seeded.feed_a}, 0, ${sql.json({ content: 'B'.repeat(1_000_000) })}, now())`,
+    );
+    await sql`
+      INSERT INTO bookmarks (user_id, feed_id, post_index, post_snapshot, bookmarked_at)
+      SELECT ${USER_A_ID}, ${seeded.feed_a}, g, jsonb_build_object('content', repeat('s', 100000)), now() - g * interval '1 second'
+      FROM generate_series(1, 120) AS g`;
+    const r = await asA().get('/bookmarks');
+    const text = await r.text();
+    const list = JSON.parse(text);
+    const per = Number((await sql`SELECT octet_length(post_snapshot::text) AS n FROM bookmarks WHERE post_index = 1`)[0]!.n);
+    expect(list).toHaveLength(Math.floor((8 * 1024 * 1024) / per));
+    expect(list.map((b: { post_index: number }) => b.post_index)).toEqual(list.map((_: unknown, i: number) => i + 1));
+    expect(text.length).toBeLessThan(8 * 1024 * 1024 + 64 * 1024);
+  });
+});

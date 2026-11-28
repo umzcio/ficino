@@ -4,15 +4,17 @@ import type { AppEnv } from '../app.js';
 import { requireUser } from '../auth/currentUser.js';
 import { recordAudit } from '../audit.js';
 import { HttpError } from '../http/errors.js';
-import { body, params, query, pyInt } from '../http/validate.js';
+import { body, params, pyInt, pyMaxLen, query } from '../http/validate.js';
+import { MAX_LIKE_LABEL_CHARS } from '../shared/inputLimits.js';
 
 const createSchema = z.object({
   feed_id: z.string(),
   post_index: z.number().int(),
   message_index: z.number().int().default(-1),
-  persona_key: z.string().nullish(),
-  post_type: z.string().nullish(),
-  category: z.string().nullish(),
+  // The preference job aggregates these labels into the stored settings, so each is short.
+  persona_key: pyMaxLen(MAX_LIKE_LABEL_CHARS).nullish(),
+  post_type: pyMaxLen(MAX_LIKE_LABEL_CHARS).nullish(),
+  category: pyMaxLen(MAX_LIKE_LABEL_CHARS).nullish(),
 });
 const delParams = z.object({ feed_id: z.string(), post_index: pyInt });
 const delQuery = z.object({ message_index: pyInt.default(-1) });

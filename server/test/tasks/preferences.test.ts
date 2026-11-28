@@ -120,6 +120,30 @@ describe('computePreferences', () => {
     expect(rows[0]!.settings.preferences.total_likes).toBe(0);
   });
 
+  it('weighs only the 1000 most recent likes; total_likes still counts every like (security review)', async () => {
+    const f = await feed([{ paper_ref: 'Old Ref' }, { paper_ref: 'New Ref' }]);
+    await sql`
+      INSERT INTO user_likes (user_id, feed_id, post_index, persona_key, post_type, category, liked_at)
+      SELECT ${s.user_a}, ${f}, CASE WHEN g = 1 THEN 0 WHEN g <= 5 THEN 3000 + g ELSE 1000 + g END, CASE WHEN g <= 5 THEN 'old' ELSE 'new' END,
+             'take', 'methods', now() - (2000 - g) * interval '1 second'
+      FROM generate_series(1, 1005) AS g`;
+    await sql`INSERT INTO user_likes (user_id, feed_id, post_index, persona_key, liked_at) VALUES (${s.user_a}, ${f}, 1, 'new', now())`;
+    const h = harness();
+    const out = await computePreferences({ user_id: s.user_a }, h.ctx, h.deps);
+    expect(out.total_likes).toBe(1006);
+    expect(out.persona_weights).toEqual({ new: 1 });
+    expect(out.liked_paper_titles).toEqual(['New Ref']);
+  });
+
+  it('cuts labels stored before the bound to 64 code points', async () => {
+    const f = await feed([{}, {}, {}, {}, {}]);
+    for (let i = 0; i < 5; i++) await like(f, i, 'p'.repeat(500), 'take', 'c'.repeat(500));
+    const h = harness();
+    const out = await computePreferences({ user_id: s.user_a }, h.ctx, h.deps);
+    expect(out.persona_weights).toEqual({ ['p'.repeat(64)]: 1 });
+    expect(out.category_weights).toEqual({ ['c'.repeat(64)]: 1 });
+  });
+
   it('is registered in HANDLERS', () => {
     expect(HANDLERS.compute_preferences).toBeTypeOf('function');
   });

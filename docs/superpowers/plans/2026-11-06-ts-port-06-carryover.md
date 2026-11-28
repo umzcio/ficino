@@ -542,6 +542,47 @@ TS-only, self-host stack; pre-existing host-specific values in older docs were r
     The rows live in `rate_limits` and the hourly prune removes them once their window ends. `AUTH_PROVIDER=none` has
     no login route and is unchanged.
 
+38. **Upload file names, annotations, bookmarks, like labels and settings values are bounded** (security review).
+    Python stored an upload's multipart file name as sent (any length, line breaks included), stored annotation text,
+    bookmark snapshots and like labels of any size, and let `PUT /settings` store any JSON value under an allowed key,
+    merging objects into the stored row; the list routes, `GET /settings`, the preference job and every job's settings
+    read then loaded all of it. Under basic auth one account could grow these until a list request or a settings read
+    held the shared api or worker. The changes (`server/src/shared/filename.ts`, `server/src/shared/inputLimits.ts`,
+    `server/src/settings/validate.ts`, migration `0005_bounded_user_inputs.sql`):
+    - `POST /papers` stores the file name with every control character (C0, DEL, C1) and line or paragraph separator
+      as a space, and a name over 255 code points keeps its first code points and its `.pdf` extension (as sent) so it
+      is exactly 255; the log line and the 201 body carry the same name. Form fields other than the file content (field
+      names, text values, file names) over the 16 KiB multipart allowance answer 413. `papers.filename` has a check
+      for 255 code points. The migration cuts stored names the same way, and cuts copies of an oversized name: the
+      `filename` in a deleted paper's audit row (to 255), and, over 300 code points (`MAX_TITLE_CHARS`), alert
+      `*title` metadata and a post source's `paper_title` in `feeds.posts` and `user_posts.sources`; an alert body
+      over 2000 code points is cut to that with an ellipsis. Names and titles within the caps are unchanged.
+    - `PUT /annotations/...` answers 422 (`Annotation is too long (at most 10000 characters)`) for a trimmed body
+      over 10,000 code points, and `annotations.body` checks the same for new rows. `GET /annotations` returns the
+      newest rows (at most 1000, as before) with each body cut to 10,000 code points, and only as many as fit 2 MiB of
+      text; `GET /annotations/:feed/:post` cuts the body the same way. Rows stored before keep their text.
+    - `POST /bookmarks` answers 413 (`Bookmarked post is too large`) for a snapshot over 128 KiB, measured as the
+      stored `jsonb` text (`bookmarks.post_snapshot` checks it for new rows). `GET /bookmarks` leaves out rows stored
+      over that size and returns the newest rows (at most 500, as before) that fit 8 MiB of snapshot text.
+    - `POST /likes` answers 422 for a `persona_key`, `post_type` or `category` over 64 code points. The preference job
+      weighs the 1000 most recent likes (oldest first, so weight keys keep first-seen order as before), cuts each label
+      to 64 code points, looks up annotations of those likes only, and takes liked titles from those likes' posts,
+      each cut to the cite or title cap; `total_likes` still counts every like. Python read every like, unordered.
+    - Every `PUT /settings` value follows its key's rule (`SETTING_SPECS`): provider names, theme, font size, post
+      spacing and extraction mode are enums of the values the app uses; model names (200), API keys (512), display
+      name and handle (100) and avatar URL (2048) are one-line strings of at most that many code points; the two
+      toggles are booleans; `personas_enabled` is at most 64 persona keys (`[A-Za-z0-9_-]`, 64 characters) mapped to
+      booleans, also after merging with the stored object; `post_type_weights` maps the five post types to numbers
+      from 0 to 1. The numeric keys keep their coercion and ranges. Anything else answers 422 naming the rule and
+      nothing is written. A warning about unknown keys lists at most 20, each cut to 64 characters, with a count.
+    - The settings reader loads only the setting keys and `preferences`, each only when its `jsonb` text is within
+      8 KiB (`preferences` 256 KiB), and drops a value that breaks its rule (the default then applies; a stored number
+      need only be finite) and any other key. Python passed unknown stored keys through to the merged settings and
+      `GET /settings`. A `PUT` writes back the row as read plus the new values, so it also sheds what an older row held
+      beyond the rules.
+    - The frontend's note editor is limited to 10,000 characters, stays open with the server's reason when a save is
+      refused, and closes once the save succeeds; the display name and handle fields are limited to 100.
+
 ## 3. Rulings made during execution
 
 - **Task 1.** The deploy-test helpers strip `COMPOSE_*` variables from the inherited env and resolve paths against the

@@ -27,6 +27,17 @@ describe('likes', () => {
     expect(row).toMatchObject({ persona_key: 'p', post_type: 't', category: 'c' });
   });
 
+  it('labels over 64 code points are 422, nothing stored (security review)', async () => {
+    for (const field of ['persona_key', 'post_type', 'category']) {
+      const r = await asA().post('/likes', { feed_id: seeded.feed_a, post_index: 0, [field]: 'p'.repeat(65) });
+      expect(r.status).toBe(422);
+      expect((await r.json()).detail[0].loc).toEqual(['body', field]);
+    }
+    expect(await likeCount(USER_A_ID, seeded.feed_a, 0)).toBe(0);
+    const ok = await asA().post('/likes', { feed_id: seeded.feed_a, post_index: 0, persona_key: '😀'.repeat(64) });
+    expect(ok.status).toBe(201);
+  });
+
   it('test_create_like_is_idempotent (201 both)', async () => {
     const c = asA();
     const payload = { feed_id: seeded.feed_a, post_index: 1, message_index: -1 };

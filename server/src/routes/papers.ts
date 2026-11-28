@@ -7,9 +7,29 @@ import { toPydanticIso } from '../db/time.js';
 import { HttpError } from '../http/errors.js';
 import { userRateLimit } from '../http/rateLimit.js';
 import { DEFAULT_WORKSPACE_ID, LIMITS } from '../shared/constants.js';
+import { sanitizeUploadFilename } from '../shared/filename.js';
 
 // +16384 allowance for multipart boilerplate around the file bytes, so a file exactly at the cap is not rejected.
 const MULTIPART_SLACK = 16384;
+
+/**
+ * UTF-8 bytes of everything in a parsed upload form except the `file` part's content: field names, text values, file
+ * names and any other file's content. It must fit the multipart allowance, so the body cap bounds the file content and
+ * nothing else can use it (a file name near the body cap, for one).
+ */
+function formOverheadBytes(form: Record<string, unknown>): number {
+  let n = 0;
+  const add = (key: string, v: unknown) => {
+    n += Buffer.byteLength(key);
+    if (typeof v === 'string') n += Buffer.byteLength(v);
+    else if (v instanceof File) n += Buffer.byteLength(v.name) + (key === 'file' ? 0 : v.size);
+  };
+  for (const [key, v] of Object.entries(form)) {
+    if (Array.isArray(v)) for (const x of v) add(key, x);
+    else add(key, v);
+  }
+  return n;
+}
 
 type Row = Record<string, any>;
 
@@ -68,6 +88,7 @@ export function papersRoutes(): Hono<AppEnv> {
       } catch {
         throw new HttpError(400, 'There was an error parsing the body');
       }
+      if (formOverheadBytes(form) > MULTIPART_SLACK) throw new HttpError(413, 'Upload form fields are too large');
       const file = form['file'];
       if (!(file instanceof File)) {
         return c.json({ detail: [{ type: 'missing', loc: ['body', 'file'], msg: 'Field required', input: null }] }, 422);
@@ -75,6 +96,8 @@ export function papersRoutes(): Hono<AppEnv> {
       if (!file.name || !file.name.toLowerCase().endsWith('.pdf')) {
         throw new HttpError(400, 'Only PDF files are accepted');
       }
+      // One line, at most MAX_FILENAME_CHARS code points, extension kept: what is stored, logged and returned.
+      const filename = sanitizeUploadFilename(file.name);
 
       const maxBytes = config.maxUploadSizeMb * 1024 * 1024;
       const contents = new Uint8Array(await file.arrayBuffer());
@@ -92,7 +115,7 @@ export function papersRoutes(): Hono<AppEnv> {
       try {
         [inserted] = await sql`
           INSERT INTO papers (user_id, corpus_id, filename, file_path, status, uploaded_at)
-          VALUES (${user.id}, ${corpusId}, ${file.name}, '', 'pending', now())
+          VALUES (${user.id}, ${corpusId}, ${filename}, '', 'pending', now())
           RETURNING id, uploaded_at`;
       } catch (e) {
         if ((e as { code?: string }).code === '23503') throw new HttpError(400, 'Invalid workspace');
@@ -110,7 +133,7 @@ export function papersRoutes(): Hono<AppEnv> {
         throw new HttpError(500, 'Failed to store uploaded file');
       }
       await sql`UPDATE papers SET file_path = ${fileRef} WHERE id = ${paperId}`;
-      logger.info({ paper_id: paperId, filename: file.name, size: contents.length }, 'paper_uploaded');
+      logger.info({ paper_id: paperId, filename, size: contents.length }, 'paper_uploaded');
 
       try {
         await queue.send('process_paper', { paper_id: paperId });
@@ -122,7 +145,7 @@ export function papersRoutes(): Hono<AppEnv> {
       logger.info({ paper_id: paperId }, 'ingestion_task_dispatched');
 
       return c.json(
-        paperFromRow({ id: paperId, user_id: user.id, filename: file.name, status: 'pending', uploaded_at: inserted!.uploaded_at }),
+        paperFromRow({ id: paperId, user_id: user.id, filename, status: 'pending', uploaded_at: inserted!.uploaded_at }),
         201,
       );
     },

@@ -166,6 +166,87 @@ describe('GET/PUT /settings', () => {
   });
 });
 
+describe('PUT /settings value rules (security review)', () => {
+  it('a wrong type or an over-long value is 422 naming the rule, and nothing is written', async () => {
+    await asA().put('/settings', { settings: { theme: 'light' } });
+    for (const [settings, detail] of [
+      [{ theme: { a: 1 } }, 'theme must be one of: dark, light'],
+      [{ theme: 'light', font_size: 'huge' }, 'font_size must be one of: small, normal, large'],
+      [{ claude_model: 'm'.repeat(201) }, 'claude_model must be a single-line string of at most 200 characters'],
+      [{ user_display_name: ['x'] }, 'user_display_name must be a single-line string of at most 100 characters'],
+      [{ auto_generate_on_upload: 'yes' }, 'auto_generate_on_upload must be true or false'],
+      [{ personas_enabled: { skeptic: 'x'.repeat(1000) } }, 'personas_enabled must be an object of at most 64 persona keys, each true or false'],
+      [{ post_type_weights: { post: 5 } }, 'post_type_weights must be an object mapping post, thread, quote, reply, figure to numbers between 0 and 1'],
+    ] as const) {
+      const r = await asA().put('/settings', { settings });
+      expect(r.status, JSON.stringify(settings)).toBe(422);
+      expect(await r.json()).toEqual({ detail });
+    }
+    expect(await stored()).toEqual({ theme: 'light' });
+  });
+
+  it('repeated writes with fresh member names cannot grow the row past the member limit', async () => {
+    const c = asA();
+    for (let i = 0; i < 63; i += 9) {
+      const batch = Object.fromEntries(Array.from({ length: 9 }, (_, j) => [`p${i + j}`, true]));
+      expect((await c.put('/settings', { settings: { personas_enabled: batch } })).status).toBe(200);
+    }
+    // 63 written so far; one more fits, two more do not.
+    const over = await c.put('/settings', { settings: { personas_enabled: { q1: true, q2: false } } });
+    expect(over.status).toBe(422);
+    expect(Object.keys((await stored())!.personas_enabled as object)).toHaveLength(63);
+    expect((await c.put('/settings', { settings: { personas_enabled: { q1: true } } })).status).toBe(200);
+    expect(Object.keys((await stored())!.personas_enabled as object)).toHaveLength(64);
+    // Existing members can still be toggled.
+    expect((await c.put('/settings', { settings: { personas_enabled: { p0: false } } })).status).toBe(200);
+  });
+
+  it('the settings page writes still work', async () => {
+    const c = asA();
+    const pages = [
+      { llm_provider: 'api' }, { vision_provider: 'ollama' }, { embed_provider: 'voyage' }, { claude_model: 'claude-haiku-4-5' },
+      { anthropic_api_key: 'sk-ant-test' }, { ollama_llm_model: 'qwen3.8:27b' }, { ollama_vision_model: '' },
+      { personas_enabled: { skeptic: true, hype: false, practitioner: true, methodologist: true, gradstudent: true } },
+      { persona_temperature: 0.9 }, { posts_per_generation: 12 },
+      { post_type_weights: { post: 0.35, thread: 0.1, quote: 0.2, reply: 0.25, figure: 0.1 } },
+      { auto_generate_on_upload: true }, { extraction_mode: 'vision' }, { chunk_max_tokens: 1200 }, { show_extraction_badge: false },
+      { user_display_name: 'Ada' }, { user_handle: '@ada_l' }, { theme: 'light' }, { font_size: 'large' }, { post_spacing: 'compact' },
+    ];
+    for (const settings of pages) expect((await c.put('/settings', { settings })).status, JSON.stringify(settings)).toBe(200);
+  });
+
+  it('a stored row is read with known keys and well-formed values only', async () => {
+    const big = Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`m${i}`, true]));
+    await sql`INSERT INTO user_settings (user_id, settings) VALUES (${USER_A_ID}, ${sql.json({
+      theme: 'light', font_size: { nested: 'x'.repeat(100_000) }, junk: 'y'.repeat(100_000), personas_enabled: big,
+      preferences: { has_signal: false },
+    } as never)})`;
+    const r = await asA().get('/settings');
+    const b = await r.json();
+    expect(b.theme).toBe('light');
+    expect(b.font_size).toBe('normal');
+    expect(b).not.toHaveProperty('junk');
+    expect(b.preferences).toEqual({ has_signal: false });
+    expect(JSON.stringify(b).length).toBeLessThan(16_384);
+    // A PUT rewrites the row from what was read: the oversized values are gone.
+    await asA().put('/settings', { settings: { post_spacing: 'compact' } });
+    const s = await stored();
+    expect(Object.keys(s!).sort()).toEqual(['post_spacing', 'preferences', 'theme']);
+  });
+
+  it('logs at most 20 dropped key names, each cut short', async () => {
+    const lines: string[] = [];
+    const logger = pino({ level: 'info' }, { write: (s: string) => void lines.push(s) });
+    const settings = Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`${'k'.repeat(1000)}${i}`, 1]));
+    const r = await client(testApp({ user: userA, logger })).put('/settings', { settings });
+    expect(r.status).toBe(200);
+    const warn = lines.map((l) => JSON.parse(l)).find((l) => l.msg === 'settings_dropped_unknown_keys');
+    expect(warn.keys).toHaveLength(20);
+    expect(warn.dropped_count).toBe(500);
+    expect(warn.keys.every((k: string) => k.length <= 64)).toBe(true);
+  });
+});
+
 describe('PUBLIC_DEPLOYMENT', () => {
   it('PUT drops provider keys silently, keeps others, never persists them', async () => {
     const r = await asA({ config: { publicDeployment: true } }).put('/settings', {

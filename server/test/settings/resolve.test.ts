@@ -44,11 +44,11 @@ describe('resolveUserSettings', () => {
     expect(Object.isFrozen(s.personas_enabled)).toBe(true);
     expect(() => { (s as Record<string, unknown>).llm_provider = 'x'; }).toThrow();
   });
-  it('merges dict keys and passes unknown keys through', async () => {
+  it('merges dict keys; a stored key that is not a setting is dropped (deliberate change 38)', async () => {
     await setRow(USER_A_ID, { personas_enabled: { skeptic: false }, custom_key: 1 });
     const s = await resolveUserSettings(sql, USER_A_ID, {});
     expect(s.personas_enabled).toMatchObject({ skeptic: false, hype: true });
-    expect(s.custom_key).toBe(1);
+    expect(s).not.toHaveProperty('custom_key');
   });
   it('public deployment reasserts operator env over stale row, user cannot launder keys', async () => {
     await setRow(USER_A_ID, { llm_provider: 'ollama', openai_api_key: 'user-key' });

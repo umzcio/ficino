@@ -121,3 +121,51 @@ describe('annotations', () => {
     expect(r.status).toBe(401);
   });
 });
+
+describe('annotations: size bounds (security review)', () => {
+  /** Rows written before the bound: the schema now refuses them, so the check is lifted while they are inserted. */
+  async function legacy(insert: () => Promise<unknown>) {
+    await sql`ALTER TABLE annotations DROP CONSTRAINT annotations_body_length`;
+    try {
+      await insert();
+    } finally {
+      await sql`ALTER TABLE annotations ADD CONSTRAINT annotations_body_length CHECK (char_length(body) <= 10000) NOT VALID`;
+    }
+  }
+
+  it('a body over 10,000 code points is 422 with a readable detail, and nothing is stored', async () => {
+    const r = await asA().put(`/annotations/${seeded.feed_a}/0`, { body: 'w'.repeat(10_001) });
+    expect(r.status).toBe(422);
+    expect(await r.json()).toEqual({ detail: 'Annotation is too long (at most 10000 characters)' });
+    expect(await count(USER_A_ID, seeded.feed_a, 0)).toBe(0);
+  });
+
+  it('10,000 code points is accepted, counted as code points; surrounding whitespace does not count', async () => {
+    const r = await asA().put(`/annotations/${seeded.feed_a}/0`, { body: `  ${'😀'.repeat(10_000)}\n` });
+    expect(r.status).toBe(200);
+    expect([...(await r.json()).body].length).toBe(10_000);
+  });
+
+  it('GET /annotations returns newest first up to a byte budget', async () => {
+    await sql`
+      INSERT INTO annotations (user_id, feed_id, post_index, body, updated_at)
+      SELECT ${USER_A_ID}, ${seeded.feed_a}, g, repeat('w', 10000), now() - g * interval '1 second'
+      FROM generate_series(1, 300) AS g`;
+    const r = await asA().get('/annotations');
+    const text = await r.text();
+    const list = JSON.parse(text);
+    expect(list).toHaveLength(Math.floor((2 * 1024 * 1024) / 10_000));
+    expect(list.map((a: { post_index: number }) => a.post_index)).toEqual(list.map((_: unknown, i: number) => i + 1));
+    expect(text.length).toBeLessThan(2 * 1024 * 1024 + 64 * 1024);
+  });
+
+  it('a row stored before the bound is returned cut to the cap by the list and single reads', async () => {
+    await legacy(() => sql`INSERT INTO annotations (user_id, feed_id, post_index, body) VALUES (${USER_A_ID}, ${seeded.feed_a}, 3, ${'L'.repeat(50_000)})`);
+    const list = await (await asA().get('/annotations')).json();
+    expect(list[0].body).toBe('L'.repeat(10_000));
+    const one = await (await asA().get(`/annotations/${seeded.feed_a}/3`)).json();
+    expect(one.body).toBe('L'.repeat(10_000));
+    // Rewriting it with an ordinary body works.
+    expect((await asA().put(`/annotations/${seeded.feed_a}/3`, { body: 'short now' })).status).toBe(200);
+  });
+});
